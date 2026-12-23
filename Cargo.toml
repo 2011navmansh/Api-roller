@@ -6,9 +6,9 @@ edition = "2024"
 [dependencies]
 anyhow = { version = "1.0.105", default-features = false }
 axum = "0.8"
-eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow"] }
+eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "default_fonts", "glow"] }
 futures-util = { version = "0.3.34", default-features = false }
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "stream", "charset"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "stream", "charset", "native-tls", "http2"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["full"] }
