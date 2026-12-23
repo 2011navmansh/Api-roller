@@ -1,0 +1,149 @@
+================================================================================
+API ROLLER - MASTER PLAN & REQUIREMENTS (DO NOT LOSE / REVOKE NA HO)
+================================================================================
+Location: C:\Projects\Api roller
+Language: Rust (single low-RAM native GUI .exe)
+Created: 2026-12-23
+
+--------------------------------------------------------------------------------
+1. CORE CONCEPT (User Requirement Summary)
+--------------------------------------------------------------------------------
+- Yeh software un companies ke liye hai jinhone ek hi PC / firm mein 10-10 (ya zyada)
+  coding agents (Kilo Code, Open Code, Claude Code, custom extensions) ek saath run
+  karne hain, par ek single AI provider API key ka RATE LIMIT inko rok deta hai.
+- Isliye user ek hi provider ki 2, 3, 4, 5, 10, 15, 500... (kitni bhi) API keys
+  (premium ya normal) add karega.
+- Humara software in saari API keys ko milkar EK hi local API / OpenAI-compatible
+  server bana dega (single endpoint). Client ko sirf hamare local server ka URL
+  dena hai, aur API key field mein kuch bhi (dummy) daal sakte hain - koi auth
+  zaroori nahi hogi.
+- Ek EXE rahegi = GUI wali app. Rust mein, RAM bahut kam khaye.
+
+--------------------------------------------------------------------------------
+2. WORKFLOW (Step-by-step)
+--------------------------------------------------------------------------------
+Step 1: Config / GUI setup
+  - GUI mein AI provider ka Base URL daalenge (e.g. https://api.openai.com/v1 ya koi bhi).
+  - Us Base URL ke andar kitni bhi API keys add karenge (paste bulk / ek-ek / edit / delete).
+  - Config file disk par save hogi (config.json). User config file ko manually bhi
+    edit kar sakta hai.
+
+Step 2: Fetch & Select Models
+  - "Fetch Models" button -> provider ke `/models` endpoint se saare models fetch.
+  - Agar provider 100 models deta hai par humein sirf best 10 chahiye:
+      * GUI mein MODEL SEARCH box hoga.
+      * Search karke sirf best models par TICK (checkbox) laga sakte hain.
+      * Deselect / Select-all-filtered options bhi honge.
+  - Server sirf SELECTED models hi `/v1/models` mein advertise karega (taaki Kilo Code
+    ya Open Code mein sirf wahi models dikhen jo humne choose kiye).
+
+Step 3: Automatic Thinking / Reasoning Effort Detection
+  - Har selected model ki "thinking" / reasoning effort levels automatically detect hongi
+    (manual select karne se misconfiguration hoti hai, isliye auto).
+  - Examples: default, none, minimal, low, medium, high, xhigh / extra high, max, etc.
+  - Kuch models `xhigh` support karte hain, kuch `max` nahi karte - sab auto handle.
+  - Kaise detect hoga:
+      (a) `/models` metadata se supported_parameters / reasoning info check karna.
+      (b) Selected model par chhota probe request bhejkar `reasoning_effort` values
+          test karna; error message mein agar supported values listed hain to parse
+          karna, warna 200 OK aane par supported maanna. Results config/cache mein save.
+  - Proxy behavior:
+      * Client (Kilo Code etc.) jo bhi thinking/reasoning_effort bheje, hamara proxy
+        us model ke supported levels mein automatically map/clamp kar dega
+        (misconfiguration nahi hogi).
+      * `/v1/models` response aur GUI mein model ke supported thinking levels dikhaye ja sakte hain.
+
+Step 4: Start Server & Connect Agents
+  - GUI mein "Start Server" / "Stop Server" button aur Port setting (default e.g. 8787).
+  - Server chalne par local URL milega: `http://127.0.0.1:<PORT>/v1`
+    (last mein `/v1` aayega - bilkul waisa jaise user ne kaha).
+  - Ise Kilo Code, Open Code, Claude Code (custom OpenAI endpoint) mein daalenge:
+      Base URL = `http://127.0.0.1:<PORT>/v1`
+      API Key  = kuch bhi (dummy, server ignore karega)
+
+--------------------------------------------------------------------------------
+3. KEY ROTATION & FAILOVER RULES (CRITICAL)
+--------------------------------------------------------------------------------
+- Round-robin rotation across all healthy API keys for that provider.
+- KEY SWITCH ON ERROR:
+  - Agar kisi API key par request ERROR de (429 rate limit, 401/403 invalid/revoked key,
+    5xx server error, network error), to TURANT next key par switch ho jaye aur wahi
+    request retry ho (client ko error na dikhe jab tak saari keys fail na hon).
+- 6-SECOND RULE:
+  - Agar koi API key request ko hang kare / response na de (upstream time-to-first-byte
+    timeout = 6 seconds, configurable in config), to 6 second baad automatically
+    timeout maan kar NEXT API key par switch ho jayega aur request retry hogi.
+  - Note: Response ke pehle byte se pehle tak retry/switch hoga (transparent failover).
+    Streaming shuru hone ke baad mid-stream switch nahi hoga.
+- Cooldown: Jo key rate-limit (429) ya hard error de, use short cooldown (e.g. 30-60s,
+  429 retry-after header respect karte hue) par rakha jayega taaki rotation smooth rahe.
+  Saari keys cooldown par hon to oldest cooldown wali key try hogi.
+- NEW / EDITED KEY PRIORITY ("sabse new key turant select ho"):
+  - Jab bhi user key edit kare (GUI se ya config.json manually edit karke), ya nayi key
+    add kare:
+      * Nayi/edited key ko rotation list ke sabse UPAR / first position par kiya jayega.
+      * Current rotation cursor reset hoga aur key generation bump hoga, cooldowns reset
+        honge taaki sabse NEW key turant agle request mein select ho jaye.
+  - Config hot-reload: background watcher config.json ke mtime ko check karega (~1s poll);
+    external edit detect hote hi in-memory config automatically reload hoga (GUI bhi
+    update hoga).
+
+--------------------------------------------------------------------------------
+4. SERVER SPEC (OpenAI Compatible)
+--------------------------------------------------------------------------------
+- Endpoints:
+  - GET  /v1/models                 -> returns ONLY user-selected models
+  - POST /v1/chat/completions       -> streaming (SSE) + non-streaming proxy with key rotation
+  - POST /v1/responses              -> pass-through proxy (for clients using Responses API)
+  - Any other /v1/* passthrough best-effort
+- Incoming Authorization header ignored (client can put any dummy key).
+- Upstream request mein Authorization: Bearer <rotated-upstream-key> lagaya jayega.
+- Upstream Base URL normalize: trailing slash hatao; agar `/models` ya `/chat/completions`
+  jodna hai to clean `/v1` path handle karo.
+
+--------------------------------------------------------------------------------
+5. TECH STACK (Low RAM, Single EXE)
+--------------------------------------------------------------------------------
+- Rust (stable MSVC, installed: rustc 1.100.1)
+- GUI: eframe / egui (native window, no Electron/WebView -> low RAM)
+- HTTP server: axum + tokio (multi-thread small worker pool)
+- HTTP client: reqwest (rustls-tls, streaming bodies, connect/response timeouts)
+- Serialization: serde + serde_json (config.json)
+- Release profile: lto = true, codegen-units = 1, strip = true -> chhota fast .exe
+- Output EXE: target\release\api-roller.exe
+
+--------------------------------------------------------------------------------
+6. CONFIG FILE STRUCTURE (config.json)
+--------------------------------------------------------------------------------
+{
+  "listen_host": "127.0.0.1",
+  "listen_port": 8787,
+  "providers": [
+    {
+      "name": "Default Provider",
+      "base_url": "https://api.openai.com/v1",
+      "api_keys": ["sk-...", "sk-..."],
+      "cooldown_seconds": 45,
+      "ttfb_timeout_seconds": 6
+    }
+  ],
+  "selected_models": ["model-a", "model-b"],
+  "thinking_levels": { "model-a": ["low", "medium", "high"] },
+  "disabled_keys_until": {}
+}
+
+--------------------------------------------------------------------------------
+7. IMPLEMENTATION CHECKLIST
+--------------------------------------------------------------------------------
+[ ] 1. Create folder C:\Projects\Api roller & write pending.txt (DONE)
+[ ] 2. cargo init Rust project + Cargo.toml dependencies
+[ ] 3. config.rs: load/save/hot-reload (mtime poll), key priority update on edit/new key
+[ ] 4. proxy.rs: axum server, /v1/models (filtered), chat/completions & passthrough,
+       round-robin + cooldown + 6s TTFB timeout + immediate next-key retry
+[ ] 5. thinking.rs: auto-detect reasoning effort levels for selected models
+[ ] 6. gui.rs: eframe app - Base URL, bulk key add/edit/remove, Fetch Models,
+       search + tick select/deselect models, auto thinking detection & display,
+       Start/Stop server button, status logs, config path info
+[ ] 7. main.rs: tokio runtime + eframe native run, single EXE
+[ ] 8. Build & test (cargo build --release), verify EXE and basic endpoints
+================================================================================
