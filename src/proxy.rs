@@ -48,7 +48,7 @@ pub async fn start_server(state: Arc<SharedState>) -> anyhow::Result<(String, Ru
 
     let (tx, rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
-        let server = axum::serve(listener, app).into_make_service();
+        let server = axum::serve(listener, app);
         let _ = server
             .with_graceful_shutdown(async move {
                 let _ = rx.await;

@@ -173,7 +173,7 @@ impl ApiRollerApp {
         list
     }
 
-    fn save_selected_to_config(&self) {
+    fn save_selected_to_config(&mut self) {
         let selected = self.collect_selected_models();
         let mut cfg = self.state.config.read().unwrap().clone();
         cfg.selected_models = selected.clone();
@@ -212,16 +212,20 @@ impl ApiRollerApp {
         self.rt_handle.spawn(async move {
             match fetch_models(&base, &keys, &client).await {
                 Ok(list) => {
+                    let models: Vec<FetchedModel> = list
+                        .into_iter()
+                        .map(|(id, meta_efforts)| FetchedModel { id, meta_efforts })
+                        .collect();
                     let mut cfg = st.config.read().unwrap().clone();
-                    for (id, eff) in &list {
-                        if let Some(e) = eff {
-                            cfg.thinking_levels.insert(id.clone(), e.clone());
+                    for m in &models {
+                        if let Some(e) = &m.meta_efforts {
+                            cfg.thinking_levels.insert(m.id.clone(), e.clone());
                         }
                     }
                     let _ = cfg.save(&st.path);
                     *st.config.write().unwrap() = cfg;
-                    st.log(format!("Fetched {} models.", list.len()));
-                    *slots().fetch_result.lock().unwrap() = Some(Some(list));
+                    st.log(format!("Fetched {} models.", models.len()));
+                    *slots().fetch_result.lock().unwrap() = Some(Some(models));
                 }
                 Err(e) => {
                     st.log(format!("Model fetch error: {e}"));
@@ -233,7 +237,7 @@ impl ApiRollerApp {
 }
 
 impl eframe::App for ApiRollerApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         while let Ok(line) = self.log_rx.try_recv() {
             if line.contains("__DETECT_DONE__") {
                 self.detecting_thinking = false;
@@ -259,10 +263,7 @@ impl eframe::App for ApiRollerApp {
                                 "{} models mile! Search box se filter karein aur best models par tick lagayein.",
                                 list.len()
                             );
-                            self.fetched_models = list
-                                .into_iter()
-                                .map(|(id, meta_efforts)| FetchedModel { id, meta_efforts })
-                                .collect();
+                            self.fetched_models = list;
                         }
                         None => {
                             self.status_msg = "Fetch failed! Neeche logs mein reason dekhein.".to_string();
@@ -280,9 +281,11 @@ impl eframe::App for ApiRollerApp {
             }
         }
 
+        let ctx = root_ui.ctx().clone();
         ctx.request_repaint_after(Duration::from_millis(250));
+        let ctx = &ctx;
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::Frame::central_panel(&ctx.style()).show(root_ui, |ui| {
             ui.heading("API Roller — Multi-Key OpenAI Compatible Local Server");
             ui.label(egui::RichText::new(&self.status_msg).color(egui::Color32::LIGHT_BLUE));
             ui.separator();

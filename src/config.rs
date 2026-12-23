@@ -152,7 +152,13 @@ impl KeyPoolState {
             // Put newest key(s) at the very front, newest added last goes first
             let mut front = new_keys.clone();
             front.reverse();
-            front.extend(self.ordered_keys.iter().filter(|k| !front.contains(k)).cloned());
+            let rest: Vec<String> = self
+                .ordered_keys
+                .iter()
+                .filter(|k| !front.contains(k))
+                .cloned()
+                .collect();
+            front.extend(rest);
             self.ordered_keys = front;
             self.cursor = 0;
             self.cooldowns.clear();
@@ -176,7 +182,7 @@ impl KeyPoolState {
         self.last_seen_keys = all_keys.to_vec();
     }
 
-    pub fn next_key(&mut self, cooldown_secs: u64, exclude: &[String]) -> Option<String> {
+    pub fn next_key(&mut self, _cooldown_secs: u64, exclude: &[String]) -> Option<String> {
         let now = Instant::now();
         let n = self.ordered_keys.len();
         if n == 0 {
