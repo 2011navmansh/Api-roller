@@ -115,6 +115,7 @@ svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width:
 .tb-brand { display: flex; align-items: center; gap: 10px; }
 .brand-mark { width: 26px; height: 26px; color: var(--ink-2); display: flex; align-items: center; justify-content: center; }
 .brand-mark svg { width: 26px; height: 26px; }
+.brand-mark img { width: 26px; height: 26px; border-radius: 6px; display: block; }
 .brand-name { font-weight: 800; letter-spacing: 0.1em; font-size: 13px; }
 .brand-tag {
   font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.12em;

@@ -355,15 +355,6 @@ async fn forward_with_rotation_raw(
             "Upstream HTTP {} on key {} (non-retryable): {}",
             status.as_u16(), mask_short(&key), short_msg
         ));
-        {
-            let mut pool = st.shared.key_pool.lock().await;
-            pool.mark_success(&key); // not a key fault; don't mark key failed
-            if let Some(s) = pool.stats.get_mut(&key) {
-                s.fail = s.fail.saturating_sub(1); // keep fail count for actual key errors
-            }
-        }
-        let mut out_headers = HeaderMap::new();
-        out_headers.insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/json"));
         return Response::builder()
             .status(status.as_u16())
             .body(Body::from(err_bytes))
@@ -399,7 +390,6 @@ where
 {
     enum State<S> {
         Active(S),
-        Tail(std::vec::IntoIter<Vec<u8>>),
         Done,
     }
     let init = State::Active(stream);
@@ -415,33 +405,20 @@ where
                                 "data: {}\n\ndata: [DONE]\n\n",
                                 json!({"error": {"message": format!("Upstream stream interrupted: {}", short_err(&e.to_string())), "type": "upstream_stream_error"}})
                             );
-                            let items = vec![msg.into_bytes()];
-                            let mut iter = State::Tail(items.into_iter());
-                            // Emit first chunk immediately by recursing once
-                            if let State::Tail(ref mut inner) = iter {
-                                if let Some(first) = inner.next() {
-                                    return Some((Ok(Bytes::from(first)), iter));
-                                }
-                            }
-                            None
+                            Some((Ok(Bytes::from(msg)), State::Done))
                         } else {
-                            Some((Err(std::io::Error::new(std::io::ErrorKind::Other, short_err(&e.to_string())))), State::Done)
+                            Some((
+                                Err(std::io::Error::other(short_err(&e.to_string()))),
+                                State::Done,
+                            ))
                         }
                     }
-                    None => Some((Ok(Bytes::new()), State::Done)).filter(|_| false),
-                },
-                State::Tail(mut iter) => match iter.next() {
-                    Some(b) => Some((Ok(Bytes::from(b)), State::Tail(iter))),
                     None => None,
                 },
                 State::Done => None,
             }
         }
     })
-}
-
-fn empty_marker_stream() -> futures_util::stream::Empty<Result<Bytes, std::io::Error>> {
-    futures_util::stream::empty()
 }
 
 fn extract_err_msg(body: &str) -> String {

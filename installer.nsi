@@ -8,8 +8,8 @@ InstallDirRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\APIRo
 RequestExecutionLevel admin
 
 !define MUI_ABORTWARNING
-!define MUI_ICON "${NSISDIR}\Contrib\Graphics\Icons\modern-install.ico"
-!define MUI_UNICON "${NSISDIR}\Contrib\Graphics\Icons\modern-uninstall.ico"
+!define MUI_ICON "assets\icon.ico"
+!define MUI_UNICON "assets\icon.ico"
 !define MUI_WELCOMEPAGE_TITLE "Welcome to API Roller Setup"
 !define MUI_WELCOMEPAGE_TEXT "This wizard will install API Roller on your computer.$\r$\n$\r$\nAPI Roller creates a single local OpenAI-compatible endpoint that rotates across all of your API keys automatically.$\r$\n$\r$\nClick Next to continue."
 !define MUI_FINISHPAGE_TITLE "API Roller Installed"

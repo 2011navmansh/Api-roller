@@ -13,7 +13,7 @@
     serverUrl: '',
     port: 8787,
     keys: [],               // [{id, masked, raw, rank, ok, fail, cooldownLeft, cooldownTotal, lastError}]
-    provider: { name: '', baseUrl: '', cooldownSeconds: 45, ttfbSeconds: 6 },
+    provider: { name: '', baseUrl: '', cooldownSeconds: 45 },
     configPath: '',
     selectedModels: [],
     thinking: {},           // id -> [levels]
@@ -216,7 +216,6 @@
     const baseEl = $('baseUrlInput');
     const cdEl = $('cooldownInput');
     const unitEl = $('cooldownUnit');
-    const ttfbEl = $('ttfbInput');
     if (document.activeElement !== portEl) portEl.value = ui.port;
     if (document.activeElement !== baseEl) baseEl.value = ui.provider.baseUrl || '';
     if (document.activeElement !== cdEl && document.activeElement !== unitEl) {
@@ -224,8 +223,6 @@
     } else {
       refreshCooldownUI();
     }
-    if (document.activeElement !== ttfbEl) ttfbEl.value = ui.provider.ttfbSeconds || 6;
-    $('ttfbNoteVal').textContent = ui.provider.ttfbSeconds || 6;
   }
 
   function renderServerControls() {
@@ -257,9 +254,9 @@
     setVal($('mRotations'), ui.metrics.rotations || 0);
     $('mRotTag').textContent = cd > 0 ? (cd + ' cooling') : (ui.keys.length ? 'healthy pool' : 'pool empty');
 
-    const activeCount = ui.running ? ready : 0;
-    setVal($('mActive'), activeCount);
-    $('mActiveSub').textContent = ui.running ? 'healthy now' : 'idle';
+    const inflight = ui.metrics.active || 0;
+    setVal($('mActive'), inflight);
+    $('mActiveSub').textContent = inflight > 0 ? 'in flight' : (ui.running ? 'idle' : 'stopped');
     $('mPoolRatio').textContent = ready + '/' + ui.keys.length;
 
     const hb = $('healthBars');
@@ -729,13 +726,11 @@
     const cdSec = readCooldownTotalSec();
     send('saveProvider', {
       baseUrl: $('baseUrlInput').value.trim(),
-      cooldownSeconds: cdSec,
-      ttfbSeconds: Math.max(1, parseInt($('ttfbInput').value, 10) || 6)
+      cooldownSeconds: cdSec
     });
-    $('ttfbNoteVal').textContent = parseInt($('ttfbInput').value, 10) || 6;
   });
 
-  ['baseUrlInput', 'cooldownInput', 'ttfbInput'].forEach(id => {
+  ['baseUrlInput', 'cooldownInput'].forEach(id => {
     $(id).addEventListener('keydown', (e) => {
       if (e.key === 'Enter') $('saveProviderBtn').click();
     });

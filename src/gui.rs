@@ -263,7 +263,6 @@ impl Engine {
                 "name": p.name,
                 "baseUrl": p.base_url,
                 "cooldownSeconds": p.cooldown_seconds,
-                "ttfbSeconds": p.ttfb_timeout_seconds,
             },
             "keys": keys,
             "fetched": fetched,
@@ -310,7 +309,6 @@ impl Engine {
             "saveProvider" => {
                 let base = msg.data.get("baseUrl").and_then(|v| v.as_str()).unwrap_or("");
                 let cooldown = msg.data.get("cooldownSeconds").and_then(|v| v.as_u64());
-                let ttfb = msg.data.get("ttfbSeconds").and_then(|v| v.as_u64());
                 let mut cfg = self.state.config.read().unwrap().clone();
                 if cfg.providers.is_empty() {
                     cfg.providers.push(ProviderConfig::default());
@@ -319,9 +317,6 @@ impl Engine {
                 if let Some(c) = cooldown {
                     // Allow up to 30 days so 6h / 12h / daily / weekly presets work
                     cfg.providers[0].cooldown_seconds = c.clamp(5, 30 * 24 * 3600);
-                }
-                if let Some(t) = ttfb {
-                    cfg.providers[0].ttfb_timeout_seconds = t.clamp(1, 120);
                 }
                 let saved_base = cfg.providers[0].base_url.clone();
                 self.state.update_config_and_persist(cfg);
@@ -658,32 +653,11 @@ fn web_data_dir() -> PathBuf {
 }
 
 fn icon_rgba(size: u32) -> (Vec<u8>, u32, u32) {
-    let mut buf = vec![0u8; (size * size * 4) as usize];
-    let s = size as i32;
-    let m = (size as f32 * 0.14) as i32;
-    for y in 0..s {
-        for x in 0..s {
-            let idx = ((y * s + x) * 4) as usize;
-            let in_sq = x >= m && x < s - m && y >= m && y < s - m;
-            if in_sq {
-                let bar1 = x >= m + s / 7 && x <= m + s / 7 + s / 10 && y >= m + s / 5 && y < s - m - s / 5;
-                let bar2 = x >= s / 2 - s / 20 && x <= s / 2 + s / 20 && y >= m + s / 5 && y < s - m - s / 5;
-                let bar3 = x >= s - m - s / 7 - s / 10 && x <= s - m - s / 7 && y >= m + s / 5 && y < s - m - s / 5;
-                let bridge = y >= s / 2 - s / 20 && y <= s / 2 + s / 20;
-                if bar1 || bar2 || bar3 || (bridge && x >= m + s / 7 && x <= s - m - s / 7) {
-                    buf[idx] = 216;
-                    buf[idx + 1] = 255;
-                    buf[idx + 2] = 62;
-                } else {
-                    buf[idx] = 18;
-                    buf[idx + 1] = 18;
-                    buf[idx + 2] = 17;
-                }
-                buf[idx + 3] = 255;
-            }
-        }
-    }
-    (buf, size, size)
+    let (bytes, dim): (&[u8], u32) = match size {
+        64 => (include_bytes!("../assets/icon_64.rgba"), 64),
+        _ => (include_bytes!("../assets/icon_32.rgba"), 32),
+    };
+    (bytes.to_vec(), dim, dim)
 }
 
 #[cfg(windows)]
@@ -720,7 +694,7 @@ pub fn run_gui(
     #[cfg(windows)]
     {
         builder = builder.with_undecorated_shadow(true);
-        let (rgba, w, h) = icon_rgba(32);
+        let (rgba, w, h) = icon_rgba(64);
         if let Ok(icon) = tao::window::Icon::from_rgba(rgba, w, h) {
             builder = builder.with_window_icon(Some(icon));
         }
@@ -784,6 +758,11 @@ pub fn run_gui(
                     .header("Content-Type", "font/woff2")
                     .header("Cache-Control", "public, max-age=31536000")
                     .body(Cow::Borrowed(&include_bytes!("../ui/fonts/geist-mono-latin.woff2")[..]))
+                    .unwrap(),
+                "icon.png" => wry::http::Response::builder()
+                    .header("Content-Type", "image/png")
+                    .header("Cache-Control", "public, max-age=31536000")
+                    .body(Cow::Borrowed(&include_bytes!("../assets/icon.png")[..]))
                     .unwrap(),
                 _ => wry::http::Response::builder()
                     .status(404)
