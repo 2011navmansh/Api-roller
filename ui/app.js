@@ -76,7 +76,14 @@
     const body = $('consoleBody');
     body.appendChild(makeLogRow(entry));
     while (body.children.length > 450) body.removeChild(body.firstChild);
+    scrollConsoleToBottom();
+  }
+
+  function scrollConsoleToBottom() {
+    const body = $('consoleBody');
+    ui._autoScroll = true;
     body.scrollTop = body.scrollHeight;
+    requestAnimationFrame(() => { ui._autoScroll = false; });
   }
 
   function makeLogRow(l) {
@@ -93,7 +100,7 @@
     filtered.forEach(l => frag.appendChild(makeLogRow(l)));
     body.innerHTML = '';
     body.appendChild(frag);
-    if (ui.follow) body.scrollTop = body.scrollHeight;
+    if (ui.follow) scrollConsoleToBottom();
   }
 
   // ---------- Snapshot state ----------
@@ -108,7 +115,13 @@
     if (s.selectedModels) ui.selectedModels = s.selectedModels;
     if (s.thinking) ui.thinking = s.thinking;
     if (s.metrics) ui.metrics = s.metrics;
+    if (s.accentColor) applyAccentTheme(s.accentColor, false);
     ui.configPath = s.configPath || '';
+    const settingsCfg = $('settingsConfigPath');
+    if (settingsCfg) settingsCfg.textContent = ui.configPath || 'config.json';
+    if ($('settingsEndpoint')) {
+      $('settingsEndpoint').textContent = ui.serverUrl || ('http://127.0.0.1:' + ui.port + '/v1');
+    }
 
     if (Array.isArray(s.fetched) && s.fetched.length) {
       const ids = [];
@@ -227,6 +240,7 @@
     const url = ui.serverUrl || ('http://127.0.0.1:' + (parseInt($('portInput').value, 10) || ui.port) + '/v1');
     $('powerSub').textContent = running ? url.replace(/^https?:\/\//, '') + ' active' : 'Bind local proxy port';
     $('tbUrl').textContent = url;
+    if ($('settingsEndpoint')) $('settingsEndpoint').textContent = url;
     $('portInput').disabled = running;
     $('applyPortBtn').disabled = running;
   }
@@ -292,9 +306,10 @@
     });
     const line = 'M' + pts.join(' L');
     const area = line + ' L' + w + ',' + h + ' L0,' + h + ' Z';
+    const accent = getComputedStyle(document.documentElement).getPropertyValue('--lime').trim() || '#d8ff3e';
     $('trafficSpark').innerHTML =
-      '<path d="' + area + '" fill="rgba(216,255,62,0.09)"></path>' +
-      '<path d="' + line + '" fill="none" stroke="#d8ff3e" stroke-width="1.6" stroke-linejoin="round"></path>';
+      '<path d="' + area + '" fill="' + hexToRgba(accent, 0.09) + '"></path>' +
+      '<path d="' + line + '" fill="none" stroke="' + accent + '" stroke-width="1.6" stroke-linejoin="round"></path>';
   }
 
   // ---------- Key pool ----------
@@ -380,19 +395,13 @@
         const i = cur.indexOf(rawKey);
         const j = act === 'up' ? i - 1 : i + 1;
         if (i < 0 || j < 0 || j >= cur.length) return;
-        // Swap in local order and promote target to position j via prioritize only for #1,
-        // for adjacent moves we send prioritizeKey for #1 or do direct: backend supports prioritizeKey.
-        // For general move, prioritize the target at index j only handles top; use prioritizeKey for top and simple info otherwise:
         if (j === 0) {
           send('prioritizeKey', { raw: rawKey });
         } else {
-          // Move by prioritizing keys above j in reverse then rawKey so rawKey lands at index j? Simpler: local pool order is rank-based;
-          // use prioritize on keys 0..j-1 then current item at j:
           const seq = cur.slice();
           const [item] = seq.splice(i, 1);
           seq.splice(j, 0, item);
-          // Send promote of element now at j-1? Instead backend only supports prioritize-to-top; emulate exact reorder:
-          reorderViaPrioritize(seq, j);
+          send('reorderKeys', { order: seq });
         }
       } else if (act === 'top') {
         send('prioritizeKey', { raw: rawKey });
@@ -405,25 +414,6 @@
     });
 
     return card;
-  }
-
-  // Since prioritizeKey moves a key to #1 with full cooldown reset, avoid spamming resets on minor moves:
-  // Implement adjacent move by prioritizing the desired #1 ONLY when target index is 0; for other indices
-  // prioritize the keys that must come after desired item in reverse order (only affects top segment).
-  function reorderViaPrioritize(desiredOrder, targetIdx) {
-    // Keep prefix [0..targetIdx-1] stable by re-promoting them in order, then targetIdx item, then keep tail via promoting? 
-    // Simpler & predictable: promote items targetIdx..0 in reverse so targetIdx lands at top? That changes top.
-    // Best clean UX: promote desiredOrder[targetIdx] to #1 if targetIdx === 0; otherwise just do exact sequence by
-    // promoting tail reversed (preserves relative order of promoted ones, resets cooldowns of few).
-    for (let i = desiredOrder.length - 1; i > targetIdx; i--) {
-      // Don't reset cooldowns of whole pool — only promote prefix needed
-    }
-    // Minimal exact approach: promote keys 0..targetIdx in order (at most targetIdx+1 promotes)
-    let chain = Promise.resolve();
-    // Just send sequentially with tiny delay so backend processes in order
-    desiredOrder.slice(0, targetIdx + 1).forEach((k, idx) => {
-      setTimeout(() => send('prioritizeKey', { raw: k }), idx * 40);
-    });
   }
 
   function orderedRanks() {
@@ -439,7 +429,7 @@
     const tag = card.querySelector('.kc-tag');
     let cls = 'ok', txt = 'READY';
     if (k.cooldownLeft > 0) {
-      cls = 'cd'; txt = 'CD ' + k.cooldownLeft + 's';
+      cls = 'cd'; txt = 'CD ' + formatDuration(k.cooldownLeft);
     } else if (k.fail > 0 && k.lastError) {
       cls = 'fail'; txt = 'RECOVERED';
     } else if (idx === 0) {
@@ -451,7 +441,7 @@
     card.querySelector('[data-f="ok"]').textContent = (k.ok || 0).toLocaleString();
     card.querySelector('[data-f="fail"]').textContent = (k.fail || 0).toLocaleString();
 
-    card.querySelector('.kc-cd').textContent = k.cooldownLeft > 0 ? 'cooling · ' + k.cooldownLeft + 's left' : (idx === 0 ? 'first in rotation' : 'in queue #' + (idx + 1));
+    card.querySelector('.kc-cd').textContent = k.cooldownLeft > 0 ? 'cooling · ' + formatDuration(k.cooldownLeft) + ' left' : (idx === 0 ? 'first in rotation' : 'in queue #' + (idx + 1));
 
     const bar = card.querySelector('.cd-bar');
     if (k.cooldownLeft > 0) {
@@ -605,9 +595,16 @@
       case 'toast':
         toast(msg.message || msg.msg || '', msg.kind || msg.level || 'ok');
         break;
-      case 'maxState':
+      case 'maxState': {
         ui.maximized = !!msg.maximized;
+        const icon = $('maxIcon');
+        if (icon) {
+          icon.innerHTML = ui.maximized
+            ? '<rect x="4" y="8" width="12" height="12" rx="2"/><path d="M8 8V6a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2"/>'
+            : '<rect x="4" y="4" width="16" height="16" rx="2"/>';
+        }
         break;
+      }
       case 'fetchStart':
         ui.fetching = true;
         $('fetchBtnLabel').textContent = 'Fetching…';
@@ -806,7 +803,7 @@
   // Console
   function setConsole(open) {
     $('consolePanel').classList.toggle('open', open);
-    if (open && ui.follow) $('consoleBody').scrollTop = $('consoleBody').scrollHeight;
+    if (open && ui.follow) scrollConsoleToBottom();
   }
   $('consoleBar').addEventListener('click', (e) => {
     if (e.target.closest('button') && !e.target.closest('#consoleToggle')) return;
@@ -826,9 +823,10 @@
   $('followBtn').addEventListener('click', () => {
     ui.follow = !ui.follow;
     $('followBtn').classList.toggle('active', ui.follow);
-    if (ui.follow) $('consoleBody').scrollTop = $('consoleBody').scrollHeight;
+    if (ui.follow) scrollConsoleToBottom();
   });
   $('consoleBody').addEventListener('scroll', () => {
+    if (ui._autoScroll) return;
     const b = $('consoleBody');
     const atBottom = b.scrollHeight - b.scrollTop - b.clientHeight < 24;
     if (!atBottom && ui.follow) {
@@ -859,5 +857,109 @@
     }
   });
 
+  // ---------- Theme & Settings page ----------
+  function hexToRgb(hex) {
+    const h = String(hex || '').trim().replace('#', '');
+    if (!/^[0-9a-fA-F]{6}$/.test(h)) return null;
+    return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+  }
+
+  function hexToRgba(hex, alpha) {
+    const rgb = hexToRgb(hex) || [216, 255, 62];
+    return 'rgba(' + rgb[0] + ',' + rgb[1] + ',' + rgb[2] + ',' + alpha + ')';
+  }
+
+  function mixWithWhite(hex, amount) {
+    const rgb = hexToRgb(hex);
+    if (!rgb) return hex;
+    const out = rgb.map(v => Math.round(v + (255 - v) * amount));
+    return '#' + out.map(v => v.toString(16).padStart(2, '0')).join('');
+  }
+
+  let currentAccent = '#d8ff3e';
+  let accentTimer = null;
+  function applyAccentTheme(hex, pushToBackend) {
+    const rgb = hexToRgb(hex);
+    if (!rgb) return false;
+    const clean = '#' + hex.replace('#', '').toLowerCase();
+    currentAccent = clean;
+    const root = document.documentElement.style;
+    root.setProperty('--lime', clean);
+    root.setProperty('--lime-hover', mixWithWhite(clean, 0.22));
+    // Dark text on accent for bright colours, light text for very dark ones
+    const lum = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255;
+    root.setProperty('--lime-ink', lum > 0.52 ? '#11130a' : '#ffffff');
+    root.setProperty('--lime-dim', hexToRgba(clean, 0.12));
+    root.setProperty('--lime-glow', hexToRgba(clean, 0.28));
+    root.setProperty('--lime-a04', hexToRgba(clean, 0.04));
+    root.setProperty('--lime-a05', hexToRgba(clean, 0.05));
+    root.setProperty('--lime-a07', hexToRgba(clean, 0.07));
+    root.setProperty('--lime-a08', hexToRgba(clean, 0.08));
+    root.setProperty('--lime-a16', hexToRgba(clean, 0.16));
+    root.setProperty('--lime-a20', hexToRgba(clean, 0.2));
+    root.setProperty('--lime-a25', hexToRgba(clean, 0.25));
+    root.setProperty('--lime-a35', hexToRgba(clean, 0.35));
+    root.setProperty('--lime-a40', hexToRgba(clean, 0.4));
+    root.setProperty('--lime-a45', hexToRgba(clean, 0.45));
+
+    // Sync controls (only when not actively typing in hex box)
+    const hexInput = $('customColorHex');
+    if (hexInput && document.activeElement !== hexInput) hexInput.value = clean;
+    const picker = $('customColorPicker');
+    if (picker) picker.value = clean;
+    document.querySelectorAll('#themeSwatches .swatch').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.color.toLowerCase() === clean);
+    });
+    drawSpark();
+
+    if (pushToBackend) {
+      clearTimeout(accentTimer);
+      accentTimer = setTimeout(() => send('setAccent', { color: clean }), 80);
+    }
+    return true;
+  }
+
+  function switchPage(page) {
+    const isSettings = page === 'settings';
+    $('consolePage').style.display = isSettings ? 'none' : '';
+    $('settingsPage').style.display = isSettings ? 'flex' : 'none';
+    $('consolePanel').style.display = isSettings ? 'none' : '';
+    document.body.dataset.page = page;
+    $('navConsoleBtn').classList.toggle('active', !isSettings);
+    $('navSettingsBtn').classList.toggle('active', isSettings);
+  }
+
+  $('navConsoleBtn').addEventListener('click', (e) => { e.stopPropagation(); switchPage('console'); });
+  $('navSettingsBtn').addEventListener('click', (e) => { e.stopPropagation(); switchPage('settings'); });
+
+  document.querySelectorAll('#themeSwatches .swatch').forEach(btn => {
+    btn.addEventListener('click', () => {
+      applyAccentTheme(btn.dataset.color, true);
+      toast('Theme colour updated.', 'ok');
+    });
+  });
+
+  $('customColorPicker').addEventListener('input', (e) => {
+    applyAccentTheme(e.target.value, true);
+  });
+  $('applyCustomColorBtn').addEventListener('click', () => {
+    let val = $('customColorHex').value.trim();
+    if (val && !val.startsWith('#')) val = '#' + val;
+    if (applyAccentTheme(val, true)) {
+      toast('Custom theme colour applied.', 'ok');
+    } else {
+      toast('Invalid HEX colour. Enter 6 hex digits like #4da3ff.', 'err');
+    }
+  });
+  $('customColorHex').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') $('applyCustomColorBtn').click();
+  });
+
+  $('settingsCopyUrlBtn').addEventListener('click', () => {
+    const url = ui.serverUrl || ('http://127.0.0.1:' + (ui.port || 8787) + '/v1');
+    send('copy', { text: url });
+  });
+
+  applyAccentTheme(currentAccent, false);
   send('ready');
 })();
