@@ -11,9 +11,9 @@ RequestExecutionLevel admin
 !define MUI_ICON "${NSISDIR}\Contrib\Graphics\Icons\modern-install.ico"
 !define MUI_UNICON "${NSISDIR}\Contrib\Graphics\Icons\modern-uninstall.ico"
 !define MUI_WELCOMEPAGE_TITLE "Welcome to API Roller Setup"
-!define MUI_WELCOMEPAGE_TEXT "API Roller local OpenAI-compatible key-rotation proxy install karega.$\r$\n$\r$\nIs wizard mein aap install location choose kar sakte hain. Continue karne ke liye Next par click karein."
+!define MUI_WELCOMEPAGE_TEXT "This wizard will install API Roller on your computer.$\r$\n$\r$\nAPI Roller creates a single local OpenAI-compatible endpoint that rotates across all of your API keys automatically.$\r$\n$\r$\nClick Next to continue."
 !define MUI_FINISHPAGE_TITLE "API Roller Installed"
-!define MUI_FINISHPAGE_TEXT "API Roller aapke PC par install ho gaya hai.$\r$\nDesktop aur Start Menu shortcut se app launch kar sakte hain."
+!define MUI_FINISHPAGE_TEXT "API Roller has been installed on your computer.$\r$\n$\r$\nLaunch it from the Desktop or Start Menu shortcut, or click Finish below to start it now."
 !define MUI_FINISHPAGE_RUN "$INSTDIR\api_roller.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "Launch API Roller now"
 
@@ -34,6 +34,7 @@ VIAddVersionKey "ProductName" "API Roller"
 VIAddVersionKey "CompanyName" "API Roller"
 VIAddVersionKey "FileDescription" "API Roller Installer"
 VIAddVersionKey "FileVersion" "0.1.0.0"
+VIAddVersionKey "LegalCopyright" "Copyright (c) Navmansh_sen23"
 
 Section "Install"
   SetOutPath "$INSTDIR"
@@ -60,12 +61,12 @@ SectionEnd
 
 Section "Uninstall"
   nsExec::ExecToLog 'taskkill /IM api_roller.exe /F'
+  Sleep 400
   Delete "$DESKTOP\API Roller.lnk"
   Delete "$SMPROGRAMS\APIRoller\API Roller.lnk"
   Delete "$SMPROGRAMS\APIRoller\Uninstall API Roller.lnk"
   RMDir "$SMPROGRAMS\APIRoller"
   Delete "$INSTDIR\api_roller.exe"
-  Delete "$INSTDIR\README.txt"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
   DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\APIRoller"
