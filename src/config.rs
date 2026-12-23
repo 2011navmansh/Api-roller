@@ -8,9 +8,6 @@ use tokio::sync::Mutex;
 fn default_cooldown() -> u64 {
     45
 }
-fn default_ttfb() -> u64 {
-    6
-}
 fn default_port() -> u16 {
     8787
 }
@@ -27,8 +24,6 @@ pub struct ProviderConfig {
     pub api_keys: Vec<String>,
     #[serde(default = "default_cooldown")]
     pub cooldown_seconds: u64,
-    #[serde(default = "default_ttfb")]
-    pub ttfb_timeout_seconds: u64,
 }
 
 fn default_provider_name() -> String {
@@ -42,7 +37,6 @@ impl Default for ProviderConfig {
             base_url: "https://api.openai.com/v1".to_string(),
             api_keys: Vec::new(),
             cooldown_seconds: 45,
-            ttfb_timeout_seconds: 6,
         }
     }
 }
