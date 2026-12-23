@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>API Roller — Key Rotation Console</title>
+  <!--STYLES-->
+</head>
+<body>
+  <div class="grain" aria-hidden="true"></div>
+
+  <!-- Frameless edge resize grips -->
+  <div class="rg rg-n" data-dir="n"></div>
+  <div class="rg rg-s" data-dir="s"></div>
+  <div class="rg rg-e" data-dir="e"></div>
+  <div class="rg rg-w" data-dir="w"></div>
+  <div class="rg rg-ne" data-dir="ne"></div>
+  <div class="rg rg-nw" data-dir="nw"></div>
+  <div class="rg rg-se" data-dir="se"></div>
+  <div class="rg rg-sw" data-dir="sw"></div>
+
+  <div class="app-shell">
+    <!-- ================= TITLEBAR ================= -->
+    <header class="titlebar" id="titlebar">
+      <div class="tb-brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 28 28" fill="none">
+            <rect x="1" y="1" width="26" height="26" rx="6" stroke="currentColor" stroke-opacity=".22" />
+            <path d="M8 8v12M14 8v12M20 8v12M8 14h12" stroke="#d8ff3e" stroke-width="2.4" stroke-linecap="round" />
+          </svg>
+        </span>
+        <span class="brand-name">API&nbsp;ROLLER</span>
+        <span class="brand-tag">KEY ROTATION CONSOLE</span>
+      </div>
+
+      <div class="tb-endpoint" id="tbEndpoint" title="Local OpenAI-compatible base URL">
+        <span class="status-dot" id="tbStatusDot"></span>
+        <span class="tb-url" id="tbUrl">http://127.0.0.1:8787/v1</span>
+        <button class="icon-btn sm" id="tbCopyUrl" title="Copy local endpoint" aria-label="Copy endpoint">
+          <svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+        </button>
+      </div>
+
+      <div class="tb-controls">
+        <button class="win-btn" id="winMin" title="Minimize" aria-label="Minimize">
+          <svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg>
+        </button>
+        <button class="win-btn" id="winMax" title="Maximize" aria-label="Maximize">
+          <svg viewBox="0 0 24 24" id="maxIcon"><rect x="5" y="5" width="14" height="14" rx="1.5"/></svg>
+        </button>
+        <button class="win-btn close" id="winClose" title="Close" aria-label="Close">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- ================= WORKSPACE ================= -->
+    <div class="workspace">
+      <!-- SIDEBAR -->
+      <aside class="sidebar">
+        <section class="side-section server-section">
+          <div class="side-head">
+            <span class="eyebrow">Relay server</span>
+            <span class="state-pill" id="serverStatePill"><span class="dot"></span><span id="serverStateText">OFFLINE</span></span>
+          </div>
+
+          <button class="power-btn" id="powerBtn">
+            <span class="power-ring">
+              <svg viewBox="0 0 24 24"><path d="M12 3v9"/><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/></svg>
+            </span>
+            <span class="power-copy">
+              <span class="power-title" id="powerTitle">Start server</span>
+              <span class="power-sub" id="powerSub">Bind local proxy port</span>
+            </span>
+            <span class="power-kbd">↵</span>
+          </button>
+
+          <div class="field-block">
+            <label class="field-label" for="portInput">
+              <span>Listen port</span>
+              <span class="field-meta" id="portHint">127.0.0.1</span>
+            </label>
+            <div class="input-row">
+              <input class="text-input mono" id="portInput" type="number" min="1024" max="65535" value="8787" spellcheck="false" />
+              <button class="btn subtle" id="applyPortBtn">Set</button>
+            </div>
+          </div>
+
+          <div class="field-block">
+            <label class="field-label" for="baseUrlInput">
+              <span>Upstream base URL</span>
+            </label>
+            <input class="text-input mono full" id="baseUrlInput" type="text" placeholder="https://api.openai.com/v1" spellcheck="false" />
+          </div>
+
+          <div class="two-col">
+            <div class="field-block">
+              <label class="field-label" for="cooldownInput"><span>Cooldown</span><span class="unit">sec</span></label>
+              <input class="text-input mono" id="cooldownInput" type="number" min="5" max="3600" value="45" />
+            </div>
+            <div class="field-block">
+              <label class="field-label" for="ttfbInput"><span>TTFB limit</span><span class="unit">sec</span></label>
+              <input class="text-input mono" id="ttfbInput" type="number" min="1" max="120" value="6" />
+            </div>
+          </div>
+
+          <button class="btn subtle full" id="saveProviderBtn">
+            <svg viewBox="0 0 24 24"><path d="M5 12l4 4L19 6"/></svg>
+            Save provider settings
+          </button>
+
+          <p class="micro-note" id="failoverNote">
+            Key par 429 / 401 / timeout aaye toh turant cooldown + next key switch. Timeout <span id="ttfbNoteVal">6</span>s se zyada response na aaye toh rotate.
+          </p>
+        </section>
+
+        <div class="side-divider"></div>
+
+        <section class="side-section policy-section">
+          <span class="eyebrow">Rotation policy</span>
+          <ul class="policy-list">
+            <li><span class="p-idx">01</span><span>Nayi key pool mein aate hi <strong>Priority #1</strong> par.</span></li>
+            <li><span class="p-idx">02</span><span>Round-robin healthy keys ke beech, bina cooldown wali.</span></li>
+            <li><span class="p-idx">03</span><span>429 / 5xx / timeout par auto-skip, cooldown khatam hote hi wapas.</span></li>
+          </ul>
+        </section>
+
+        <div class="side-footer">
+          <div class="cfg-row">
+            <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
+            <span class="cfg-path" id="configPath" title="config.json">config.json</span>
+          </div>
+          <div class="cfg-actions">
+            <button class="btn ghost sm" id="openConfigBtn">Open file</button>
+            <span class="ram-note" title="Lightweight native WebView2 · 2 worker threads">native · webview2</span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- MAIN -->
+      <main class="main">
+        <!-- TELEMETRY STRIP -->
+        <section class="telemetry">
+          <div class="metric">
+            <div class="m-label">Total requests</div>
+            <div class="m-value-row">
+              <span class="m-value" id="mTotal">0</span>
+              <span class="m-unit" id="mRate">0 req/s</span>
+            </div>
+          </div>
+          <div class="metric">
+            <div class="m-label">Key rotations</div>
+            <div class="m-value-row">
+              <span class="m-value" id="mRotations">0</span>
+              <span class="m-tag" id="mRotTag">pool ready</span>
+            </div>
+          </div>
+          <div class="metric">
+            <div class="m-label">In flight</div>
+            <div class="m-value-row">
+              <span class="m-value" id="mActive">0</span>
+              <span class="m-unit" id="mActiveSub">idle</span>
+            </div>
+          </div>
+          <div class="metric spark-metric">
+            <div class="m-label-row">
+              <span class="m-label">Pool health</span>
+              <span class="m-unit mono" id="mPoolRatio">0/0</span>
+            </div>
+            <div class="health-wrap">
+              <div class="health-bars" id="healthBars"></div>
+            </div>
+          </div>
+          <div class="metric throughput-metric">
+            <div class="m-label-row">
+              <span class="m-label">Traffic pulse</span>
+              <span class="m-live-dot" id="pulseDot"></span>
+            </div>
+            <svg class="spark" id="trafficSpark" viewBox="0 0 160 36" preserveAspectRatio="none" aria-hidden="true"></svg>
+          </div>
+        </section>
+
+        <!-- TWO PANES -->
+        <div class="panes">
+          <!-- KEY POOL -->
+          <section class="pane pool-pane">
+            <div class="pane-head">
+              <div class="pane-title-wrap">
+                <h2 class="pane-title">Key pool</h2>
+                <span class="count-badge" id="keyCountBadge">0</span>
+              </div>
+              <div class="pane-actions">
+                <button class="btn ghost sm" id="clearCooldownsBtn" title="Reset all cooldown timers">
+                  <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+                  Reset timers
+                </button>
+              </div>
+            </div>
+
+            <div class="composer">
+              <div class="composer-box" id="composerBox">
+                <textarea id="keyInput" rows="2" placeholder="Paste API keys here… (comma, space ya newline separated)" spellcheck="false"></textarea>
+                <div class="composer-bar">
+                  <span class="composer-hint"><span class="kbd">Ctrl</span>+<span class="kbd">↵</span> add · <span class="lime-text">newest → #1</span></span>
+                  <div class="composer-btns">
+                    <button class="icon-btn" id="clearKeyInputBtn" title="Clear input" aria-label="Clear input">
+                      <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+                    </button>
+                    <button class="btn accent" id="addKeysBtn">
+                      <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+                      Add keys
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Rotation circuit strip -->
+            <div class="circuit-wrap" id="circuitWrap">
+              <div class="circuit-label">ROTATION ORDER</div>
+              <div class="circuit" id="circuit"></div>
+            </div>
+
+            <!-- Key list -->
+            <div class="list-scroll" id="keyList"></div>
+
+            <div class="empty-state" id="keyEmpty">
+              <div class="empty-art" aria-hidden="true">
+                <svg viewBox="0 0 96 64" fill="none">
+                  <rect x="6" y="12" width="50" height="40" rx="5" stroke="#34342e" stroke-width="1.5"/>
+                  <circle cx="20" cy="32" r="5" stroke="#d8ff3e" stroke-width="1.5"/>
+                  <path d="M32 32h14M41 32v5M45 32v3" stroke="#d8ff3e" stroke-width="1.5" stroke-linecap="round"/>
+                  <path d="M62 20h28M62 32h20M62 44h24" stroke="#2b2b26" stroke-width="2" stroke-linecap="round" stroke-dasharray="3 4"/>
+                </svg>
+              </div>
+              <div class="empty-title">Pool abhi khaali hai</div>
+              <p class="empty-desc">Upar apni <span class="mono">sk-…</span> keys paste karein. Sabse nayi key seedha <span class="lime-text">priority #1</span> par chadh jayegi.</p>
+            </div>
+          </section>
+
+          <!-- MODEL MATRIX -->
+          <section class="pane models-pane">
+            <div class="pane-head">
+              <div class="pane-title-wrap">
+                <h2 class="pane-title">Model matrix</h2>
+                <span class="count-badge" id="modelCountBadge">0</span>
+                <span class="sel-pill" id="selCountPill">0 selected</span>
+              </div>
+              <div class="pane-actions">
+                <button class="btn subtle sm" id="detectBtn" title="Auto-detect supported reasoning_effort levels for selected models">
+                  <svg viewBox="0 0 24 24" class="icon-spin-target"><path d="M12 3a4 4 0 0 0-4 4 4 4 0 0 0-3 6.7A4 4 0 0 0 9 20h6a4 4 0 0 0 4-6.3A4 4 0 0 0 16 7a4 4 0 0 0-4-4z"/><path d="M12 8v8M9 11h6"/></svg>
+                  <span id="detectBtnLabel">Detect thinking</span>
+                </button>
+                <button class="btn accent sm" id="fetchModelsBtn">
+                  <svg viewBox="0 0 24 24" class="fetch-icon" id="fetchIcon"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+                  <span id="fetchBtnLabel">Fetch models</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="model-tools">
+              <div class="search-box">
+                <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+                <input id="modelSearch" type="text" placeholder="Filter models by name…" spellcheck="false" autocomplete="off" />
+                <span class="kbd-hint" id="searchKbd">/</span>
+                <button class="icon-btn xs hidden" id="clearSearchBtn" title="Clear search" aria-label="Clear search">
+                  <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+                </button>
+              </div>
+              <div class="family-row" id="familyChips"></div>
+              <div class="bulk-row">
+                <span class="bulk-info" id="bulkInfo">Fetch models to populate the matrix</span>
+                <div class="bulk-btns">
+                  <button class="text-btn" id="selectShownBtn">Select shown</button>
+                  <span class="sep">·</span>
+                  <button class="text-btn" id="clearShownBtn">Deselect shown</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="thinking-legend">
+              <span class="tl-item"><span class="chip-demo lvl">high</span> supported <span class="mono">reasoning_effort</span></span>
+              <span class="tl-item"><span class="chip-demo std">standard</span> non-reasoning / fixed</span>
+            </div>
+
+            <div class="list-scroll model-list" id="modelList"></div>
+
+            <div class="empty-state" id="modelEmpty">
+              <div class="empty-art" aria-hidden="true">
+                <svg viewBox="0 0 96 64" fill="none">
+                  <rect x="10" y="14" width="22" height="14" rx="3" stroke="#34342e" stroke-width="1.5"/>
+                  <rect x="10" y="36" width="22" height="14" rx="3" stroke="#34342e" stroke-width="1.5"/>
+                  <rect x="40" y="14" width="22" height="14" rx="3" stroke="#d8ff3e" stroke-width="1.5"/>
+                  <rect x="40" y="36" width="22" height="14" rx="3" stroke="#34342e" stroke-width="1.5" stroke-dasharray="3 3"/>
+                  <path d="M68 21h16M68 43h12" stroke="#2b2b26" stroke-width="2" stroke-linecap="round"/>
+                </svg>
+              </div>
+              <div class="empty-title" id="modelEmptyTitle">Abhi models load nahi hue</div>
+              <p class="empty-desc" id="modelEmptyDesc"><span class="accent-btn-inline">Fetch models</span> dabayein — provider se list aayegi aur select karte hi thinking levels auto-detect honge.</p>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+
+    <!-- ================= CONSOLE ================= -->
+    <footer class="console" id="consolePanel">
+      <div class="console-bar" id="consoleBar">
+        <button class="console-toggle" id="consoleToggle" title="Toggle console (Ctrl+B)">
+          <svg viewBox="0 0 24 24" class="chev" id="consoleChev"><path d="M6 15l6-6 6 6"/></svg>
+        </button>
+        <span class="console-title">
+          <svg viewBox="0 0 24 24"><path d="M4 17l6-5-6-5M12 19h8"/></svg>
+          Live log
+        </span>
+        <span class="console-count" id="consoleCount">0</span>
+        <div class="log-filters" id="logFilters">
+          <button class="lf-btn active" data-lf="all">All</button>
+          <button class="lf-btn" data-lf="ok">Success</button>
+          <button class="lf-btn" data-lf="rot">Rotate</button>
+          <button class="lf-btn" data-lf="err">Errors</button>
+        </div>
+        <div class="console-spacer"></div>
+        <button class="follow-btn active" id="followBtn" title="Auto-scroll to latest log">
+          <svg viewBox="0 0 24 24"><path d="M12 3v13M6 11l6 6 6-6M5 21h14"/></svg>
+          Follow
+        </button>
+        <button class="btn ghost xs" id="clearConsoleBtn">Clear view</button>
+      </div>
+      <div class="console-body" id="consoleBody"></div>
+    </footer>
+  </div>
+
+  <!-- Toast notifications -->
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <!--SCRIPT-->
+</body>
+</html>
