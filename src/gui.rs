@@ -15,7 +15,7 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{ResizeDirection, Window, WindowBuilder};
 use wry::{
-    NewWindowResponse, PageLoadEvent, ScrollBarStyle, Theme, WebContext, WebView, WebViewBuilder,
+    NewWindowResponse, PageLoadEvent, ScrollBarStyle, Theme, WebContext, WebViewBuilder,
     WebViewBuilderExtWindows,
 };
 
@@ -258,6 +258,7 @@ impl Engine {
                 "ttfbSeconds": p.ttfb_timeout_seconds,
             },
             "keys": keys,
+            "fetched": fetched,
             "selectedModels": cfg.selected_models,
             "thinking": cfg.thinking_levels,
             "configPath": self.state.path.to_string_lossy(),
@@ -390,8 +391,15 @@ impl Engine {
                 self.rt.spawn(async move {
                     match start_server(st.clone()).await {
                         Ok((url, srv)) => {
-                            if let Some(p) = st.config.read().unwrap().providers.first() {
-                                let keys = p.api_keys.clone();
+                            let keys = st
+                                .config
+                                .read()
+                                .unwrap()
+                                .providers
+                                .first()
+                                .map(|p| p.api_keys.clone())
+                                .unwrap_or_default();
+                            if !keys.is_empty() {
                                 st.key_pool.lock().await.sync_keys(&keys);
                             }
                             st.log(format!("Server online at {url}"));
@@ -618,7 +626,7 @@ fn apply_dwm_dark(window: &Window) {
         let dark: i32 = 1;
         DwmSetWindowAttribute(
             hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
             &dark as *const i32 as *const core::ffi::c_void,
             4,
         );
@@ -686,7 +694,7 @@ pub fn run_gui(
     let page_proxy = event_loop.create_proxy();
 
     let webview = WebViewBuilder::new_with_web_context(&mut web_ctx)
-        .with_custom_protocol("ar".to_string(), |_id, request| {
+        .with_custom_protocol("ar".to_string(), move |_id, request| {
             let uri = request.uri().to_string();
             let after_scheme = uri.split("://").nth(1).unwrap_or("/");
             let raw_path = after_scheme.split('/').skip(1).collect::<Vec<_>>().join("/");

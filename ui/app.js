@@ -110,6 +110,24 @@
     if (s.metrics) ui.metrics = s.metrics;
     ui.configPath = s.configPath || '';
 
+    if (Array.isArray(s.fetched) && s.fetched.length) {
+      const ids = [];
+      s.fetched.forEach(item => {
+        const id = typeof item === 'string' ? item : item.id;
+        if (!id) return;
+        ids.push(id);
+        if (item && Array.isArray(item.meta) && item.meta.length) {
+          ui.metaEfforts[id] = item.meta;
+          if (!ui.thinking[id]) ui.thinking[id] = item.meta;
+        }
+      });
+      if (ids.length) {
+        const set = new Set(ui.fetchedList);
+        ids.forEach(id => set.add(id));
+        ui.fetchedList = Array.from(set);
+      }
+    }
+
     // Merge any meta efforts from fetched /models into thinking display where detect hasn't run
     for (const id of Object.keys(ui.metaEfforts)) {
       if (!ui.thinking[id] && ui.metaEfforts[id]) {
