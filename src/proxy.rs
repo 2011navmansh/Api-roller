@@ -258,6 +258,9 @@ async fn handle_proxy(State(ctx): State<ProxyCtx>, req: Request) -> Response {
                 ));
                 let mut pool = ctx.state.key_pool.lock().await;
                 pool.mark_cooldown(&key, provider.cooldown_seconds.min(15).max(5));
+                if let Some(s) = pool.stats.get_mut(&key) {
+                    s.last_error = format!("TTFB timeout ({}s)", ttfb.as_secs());
+                }
                 last_error_body = format!("Timeout after {}s on key ...{}", ttfb.as_secs(), tail_key(&key));
                 continue;
             }
@@ -265,6 +268,9 @@ async fn handle_proxy(State(ctx): State<ProxyCtx>, req: Request) -> Response {
                 ctx.state.log(format!("Key ...{} network error: {e} -> next key", tail_key(&key)));
                 let mut pool = ctx.state.key_pool.lock().await;
                 pool.mark_cooldown(&key, 10);
+                if let Some(s) = pool.stats.get_mut(&key) {
+                    s.last_error = "Network error".to_string();
+                }
                 last_error_body = format!("Network error: {e}");
                 continue;
             }
@@ -274,6 +280,9 @@ async fn handle_proxy(State(ctx): State<ProxyCtx>, req: Request) -> Response {
         let status = resp.status();
         if status.is_success() {
             ctx.state.log(format!("Key ...{} se SUCCESS ({})", tail_key(&key), status.as_u16()));
+            if let Ok(mut pool) = ctx.state.key_pool.try_lock() {
+                pool.mark_success(&key);
+            }
             let resp_status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK);
             let mut builder = Response::builder().status(resp_status);
             if let Some(ct) = resp.headers().get("content-type").and_then(|h| h.to_str().ok()) {
@@ -313,6 +322,10 @@ async fn handle_proxy(State(ctx): State<ProxyCtx>, req: Request) -> Response {
         {
             let mut pool = ctx.state.key_pool.lock().await;
             pool.mark_cooldown(&key, cd);
+            let msg = format!("HTTP {}", status.as_u16());
+            if let Some(s) = pool.stats.get_mut(&key) {
+                s.last_error = msg;
+            }
         }
     }
 

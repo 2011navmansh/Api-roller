@@ -118,12 +118,23 @@ impl AppConfig {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct KeyStats {
+    pub ok: u64,
+    pub fail: u64,
+    pub cooldown_until: Option<Instant>,
+    pub cooldown_total_secs: u64,
+    pub last_error: String,
+    pub last_used_secs: u64,
+}
+
 #[derive(Default)]
 pub struct KeyPoolState {
     /// Keys ordered by priority (index 0 = newest/prioritized)
     pub ordered_keys: Vec<String>,
     pub cursor: usize,
     pub cooldowns: HashMap<String, Instant>,
+    pub stats: HashMap<String, KeyStats>,
     pub last_seen_keys: Vec<String>,
 }
 
@@ -232,7 +243,25 @@ impl KeyPoolState {
 
     pub fn mark_cooldown(&mut self, key: &str, secs: u64) {
         self.cooldowns.insert(key.to_string(), Instant::now() + Duration::from_secs(secs));
+        let st = self.stats.entry(key.to_string()).or_default();
+        st.fail += 1;
+        st.cooldown_total_secs = secs;
+        st.cooldown_until = Some(Instant::now() + Duration::from_secs(secs));
+        st.last_used_secs = now_epoch_secs();
     }
+
+    pub fn mark_success(&mut self, key: &str) {
+        let st = self.stats.entry(key.to_string()).or_default();
+        st.ok += 1;
+        st.last_used_secs = now_epoch_secs();
+    }
+}
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub struct SharedState {
@@ -240,6 +269,14 @@ pub struct SharedState {
     pub key_pool: Mutex<KeyPoolState>,
     pub path: PathBuf,
     pub log_tx: tokio::sync::broadcast::Sender<String>,
+    pub log_history: std::sync::Mutex<Vec<String>>,
+    pub started_at: Instant,
+}
+
+impl SharedState {
+    pub fn uptime_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
 }
 
 impl SharedState {
@@ -250,12 +287,21 @@ impl SharedState {
             key_pool: Mutex::new(KeyPoolState::default()),
             path,
             log_tx: tx,
+            log_history: std::sync::Mutex::new(Vec::new()),
+            started_at: Instant::now(),
         });
         (st, rx)
     }
 
     pub fn log(&self, msg: impl Into<String>) {
         let line = format!("{}  {}", chrono_like_timestamp(), msg.into());
+        if let Ok(mut h) = self.log_history.lock() {
+            h.push(line.clone());
+            if h.len() > 600 {
+                let excess = h.len() - 600;
+                h.drain(0..excess);
+            }
+        }
         let _ = self.log_tx.send(line);
     }
 
