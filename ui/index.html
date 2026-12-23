@@ -126,7 +126,7 @@
           </button>
 
           <p class="micro-note" id="failoverNote">
-            On 429 / 401 / network error the key immediately enters cooldown and switches to the next key. No TTFB cutoff — long thinking requests run to completion.
+            Keys rotate ONLY on "Daily limit reached / no permanent credit" errors (key enters cooldown and switches). All other API errors pass straight through — no TTFB cutoff.
           </p>
         </section>
 
@@ -137,7 +137,7 @@
           <ul class="policy-list">
             <li><span class="p-idx">01</span><span>Newest key added to the pool goes straight to <strong>Priority #1</strong>.</span></li>
             <li><span class="p-idx">02</span><span>Round-robin across healthy keys that are not on cooldown.</span></li>
-            <li><span class="p-idx">03</span><span>Auto-skip on 429 / 401 / 5xx / network error; key returns when cooldown ends.</span></li>
+            <li><span class="p-idx">03</span><span>Auto-skip on daily-limit ("no permanent credit") error; key returns when cooldown ends.</span></li>
           </ul>
         </section>
 
@@ -363,6 +363,22 @@
                 <div class="tp-line"></div>
               </div>
             </div>
+          </section>
+
+          <!-- BACKGROUND / TRAY BEHAVIOR -->
+          <section class="settings-card">
+            <div class="sc-head">
+              <h2 class="sc-title">Background &amp; tray</h2>
+              <span class="sc-hint">Server runs on background threads at full speed. Minimizing or closing to tray turns off the UI preview and lowers RAM usage.</span>
+            </div>
+            <label class="tray-toggle-row" style="display:flex; align-items:center; justify-content:space-between; gap:14px; padding:10px 0; cursor:pointer;">
+              <span><strong>Auto-start proxy server</strong><br><span class="sc-hint">Start the local relay immediately when API Roller launches</span></span>
+              <input type="checkbox" id="autoStartToggle" style="width:18px; height:18px; accent-color:var(--lime);" />
+            </label>
+            <label class="tray-toggle-row" style="display:flex; align-items:center; justify-content:space-between; gap:14px; padding:10px 0; cursor:pointer;">
+              <span><strong>Close to system tray while server is running</strong><br><span class="sc-hint">Clicking X hides the window to the tray. Quit from the tray icon to stop completely.</span></span>
+              <input type="checkbox" id="closeToTrayToggle" style="width:18px; height:18px; accent-color:var(--lime);" />
+            </label>
           </section>
 
           <!-- CONNECTION / ENDPOINT INFO -->

@@ -42,16 +42,17 @@ Section "Install"
   nsExec::ExecToLog 'taskkill /IM api_roller.exe /F'
   Sleep 500
   File /oname=api_roller.exe "target\release\api_roller.exe"
+  File /oname=icon.ico "assets\icon.ico"
 
   CreateDirectory "$SMPROGRAMS\APIRoller"
-  CreateShortcut "$SMPROGRAMS\APIRoller\API Roller.lnk" "$INSTDIR\api_roller.exe"
+  CreateShortcut "$SMPROGRAMS\APIRoller\API Roller.lnk" "$INSTDIR\api_roller.exe" "" "$INSTDIR\icon.ico" 0
   CreateShortcut "$SMPROGRAMS\APIRoller\Uninstall API Roller.lnk" "$INSTDIR\uninstall.exe"
-  CreateShortcut "$DESKTOP\API Roller.lnk" "$INSTDIR\api_roller.exe"
+  CreateShortcut "$DESKTOP\API Roller.lnk" "$INSTDIR\api_roller.exe" "" "$INSTDIR\icon.ico" 0
 
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\APIRoller" "DisplayName" "API Roller"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\APIRoller" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\APIRoller" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\APIRoller" "DisplayIcon" "$INSTDIR\api_roller.exe"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\APIRoller" "DisplayIcon" "$INSTDIR\icon.ico"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\APIRoller" "DisplayVersion" "0.1.0"
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\APIRoller" "NoModify" 1
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\APIRoller" "NoRepair" 1
@@ -68,6 +69,7 @@ Section "Uninstall"
   RMDir "$SMPROGRAMS\APIRoller"
   Delete "$INSTDIR\api_roller.exe"
   Delete "$INSTDIR\uninstall.exe"
+  Delete "$INSTDIR\icon.ico"
   RMDir "$INSTDIR"
   DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\APIRoller"
 SectionEnd

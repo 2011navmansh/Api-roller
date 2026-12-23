@@ -116,6 +116,8 @@
     if (s.thinking) ui.thinking = s.thinking;
     if (s.metrics) ui.metrics = s.metrics;
     if (s.accentColor) applyAccentTheme(s.accentColor, false);
+    if (typeof s.autoStart === 'boolean' && $('autoStartToggle')) $('autoStartToggle').checked = s.autoStart;
+    if (typeof s.closeToTray === 'boolean' && $('closeToTrayToggle')) $('closeToTrayToggle').checked = s.closeToTray;
     ui.configPath = s.configPath || '';
     const settingsCfg = $('settingsConfigPath');
     if (settingsCfg) settingsCfg.textContent = ui.configPath || 'config.json';
@@ -948,6 +950,13 @@
   });
   $('customColorHex').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') $('applyCustomColorBtn').click();
+  });
+
+  if ($('autoStartToggle')) $('autoStartToggle').addEventListener('change', (e) => {
+    send('setAutoStart', { on: e.target.checked });
+  });
+  if ($('closeToTrayToggle')) $('closeToTrayToggle').addEventListener('change', (e) => {
+    send('setCloseToTray', { on: e.target.checked });
   });
 
   $('settingsCopyUrlBtn').addEventListener('click', () => {

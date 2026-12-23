@@ -110,8 +110,15 @@ fn mask_short(k: &str) -> String {
     format!("...{}", k.chars().skip(n - 4).collect::<String>())
 }
 
-fn is_retryable_status(code: u16) -> bool {
-    code == 429 || code == 401 || code == 403 || code == 408 || code == 409 || code >= 500
+/// Rotation happens ONLY when the upstream API explicitly reports its daily free-tier
+/// limit ("Daily limit reached and no permanent credit available", usually HTTP 403).
+/// Every other API error (429 rate limits, 401 invalid key, 400 bad request, 5xx, etc.)
+/// is passed straight back to the client without rotating keys or cooling them down.
+fn is_daily_limit_error(body: &str) -> bool {
+    let low = body.to_ascii_lowercase();
+    low.contains("daily limit reached")
+        || low.contains("no permanent credit available")
+        || (low.contains("limited to") && low.contains("requests per day") && low.contains("permanent credit"))
 }
 
 async fn chat_completions(State(st): State<AppState>, req: Request) -> Response {
@@ -193,11 +200,11 @@ async fn forward_with_rotation_raw(
         return text_err(StatusCode::SERVICE_UNAVAILABLE, "No API keys configured in API Roller pool.");
     }
 
-    // Try each pool key at most once per request (up to 32 keys per pass) — no fixed TTFB/6s cutoff.
+    // Rotate only across keys that actually hit the daily-limit error (up to 32 keys per pass).
     let max_attempts = provider_keys.clamp(1, 32);
     let mut exclude: Vec<String> = Vec::new();
-    let mut last_status = StatusCode::BAD_GATEWAY;
-    let mut last_err_body = Bytes::from_static(b"All upstream API keys failed");
+    let mut last_status = StatusCode::TOO_MANY_REQUESTS;
+    let mut last_err_body = Bytes::from_static(b"All API keys reached their daily limit");
     let mut last_err_text = String::new();
 
     for attempt in 0..max_attempts {
@@ -248,7 +255,7 @@ async fn forward_with_rotation_raw(
         }
 
         // NO time-to-first-byte timeout: slow thinking / queued requests are allowed to finish.
-        // Only network/transport errors or error HTTP statuses trigger key rotation.
+        // Network / transport errors are returned directly without key rotation.
         let send_result = upstream_req.send().await;
 
         let resp = match send_result {
@@ -256,17 +263,29 @@ async fn forward_with_rotation_raw(
             Err(e) => {
                 {
                     let mut pool = st.shared.key_pool.lock().await;
-                    pool.mark_cooldown(&key, cooldown_secs);
                     if let Some(s) = pool.stats.get_mut(&key) {
-                        s.last_error = format!("Connection error: {}", short_err(&e.to_string()));
+                        s.fail = s.fail.saturating_add(1);
+                        s.last_error = format!("Network error (not rotated): {}", short_err(&e.to_string()));
                     }
                 }
                 st.shared.log(format!(
-                    "Key {} network error ({}) -> cooldown {}s, switching key",
-                    mask_short(&key), short_err(&e.to_string()), cooldown_secs
+                    "Key {} network error ({}) -> not rotating (only daily-limit errors rotate)",
+                    mask_short(&key),
+                    short_err(&e.to_string())
                 ));
-                exclude.push(key);
-                continue;
+                return Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "error": {
+                                "message": format!("Upstream connection error: {}", short_err(&e.to_string())),
+                                "type": "upstream_connection_error"
+                            }
+                        }))
+                        .unwrap_or_default(),
+                    ))
+                    .unwrap_or_else(|_| text_err(StatusCode::BAD_GATEWAY, "Upstream connection error"));
             }
         };
 
@@ -321,8 +340,7 @@ async fn forward_with_rotation_raw(
             });
         }
 
-        // Non-2xx: capture body (bounded read) so we can relay error details if all keys fail
-        let retryable = is_retryable_status(status.as_u16());
+        // Non-2xx: capture body (bounded read) so we can relay exact error details to client
         let err_bytes = match tokio::time::timeout(Duration::from_secs(15), resp.bytes()).await {
             Ok(Ok(b)) => b,
             _ => Bytes::new(),
@@ -330,7 +348,7 @@ async fn forward_with_rotation_raw(
         let err_str = String::from_utf8_lossy(&err_bytes).to_string();
         let short_msg = extract_err_msg(&err_str);
 
-        if retryable {
+        if is_daily_limit_error(&err_str) {
             {
                 let mut pool = st.shared.key_pool.lock().await;
                 pool.mark_cooldown(&key, cooldown_secs);
@@ -339,31 +357,51 @@ async fn forward_with_rotation_raw(
                 }
             }
             st.shared.log(format!(
-                "Key {} HTTP {} ({}) -> cooldown {}s, rotating",
-                mask_short(&key), status.as_u16(), short_msg, cooldown_secs
+                "Key {} daily limit reached ({}) -> cooldown {}s, rotating key",
+                mask_short(&key), short_msg, cooldown_secs
             ));
-            last_status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            last_status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::TOO_MANY_REQUESTS);
             last_err_body = err_bytes;
             last_err_text = err_str;
             exclude.push(key);
             continue;
         }
 
-        // Non-retryable client error (400 bad request params, 404 model not found, 422 etc.)
-        // Do NOT rotate keys (all keys will fail identically); pass response straight back.
+        // All other API errors (429, 401, non-daily 403, 400, 404, 5xx, etc.) are ignored for rotation:
+        // pass upstream status + body straight back to the client on the SAME key, no cooldown.
+        {
+            let mut pool = st.shared.key_pool.lock().await;
+            if let Some(s) = pool.stats.get_mut(&key) {
+                s.fail = s.fail.saturating_add(1);
+                s.last_error = format!("HTTP {} (not rotated): {}", status.as_u16(), short_msg);
+            }
+        }
         st.shared.log(format!(
-            "Upstream HTTP {} on key {} (non-retryable): {}",
-            status.as_u16(), mask_short(&key), short_msg
+            "Upstream HTTP {} on key {} (not rotated, passing through): {}",
+            status.as_u16(),
+            mask_short(&key),
+            short_msg
         ));
-        return Response::builder()
-            .status(status.as_u16())
+        let mut err_resp = Response::builder().status(status.as_u16());
+        if let Ok(h) = err_resp.headers_mut() {
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/json");
+            if let Ok(hv) = header::HeaderValue::from_str(ct) {
+                h.insert(header::CONTENT_TYPE, hv);
+            }
+        }
+        return err_resp
             .body(Body::from(err_bytes))
             .unwrap_or_else(|_| text_err(StatusCode::BAD_GATEWAY, "Upstream error"));
     }
 
     st.shared.log(format!(
-        "All tried keys exhausted ({} attempts) -> returning last upstream error HTTP {}",
-        max_attempts, last_status.as_u16()
+        "All keys hit daily limit ({} attempts) -> returning last upstream error HTTP {}",
+        max_attempts,
+        last_status.as_u16()
     ));
     let mut resp = Response::builder().status(last_status.as_u16());
     if let Ok(h) = resp.headers_mut() {
@@ -373,7 +411,7 @@ async fn forward_with_rotation_raw(
         Bytes::from(last_err_text)
     } else if last_err_body.is_empty() {
         Bytes::from(serde_json::to_vec(&json!({
-            "error": {"message": "All API keys in the pool failed or are rate-limited. Try again shortly.", "type": "rate_limit_error"}
+            "error": {"message": "All API keys in the pool hit their daily limit. Try again later or increase cooldown interval.", "type": "daily_limit_reached"}
         })).unwrap_or_default())
     } else {
         last_err_body

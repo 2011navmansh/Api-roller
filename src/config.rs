@@ -63,6 +63,14 @@ pub struct AppConfig {
     pub model_provider: HashMap<String, usize>,
     #[serde(default = "default_accent_color")]
     pub accent_color: String,
+    #[serde(default = "default_true")]
+    pub auto_start: bool,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -75,6 +83,8 @@ impl Default for AppConfig {
             thinking_levels: HashMap::new(),
             model_provider: HashMap::new(),
             accent_color: default_accent_color(),
+            auto_start: true,
+            close_to_tray: true,
         }
     }
 }

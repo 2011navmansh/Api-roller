@@ -36,6 +36,17 @@ enum WinAction {
 enum BridgeMsg {
     Js(String),
     Win(WinAction),
+    #[cfg(windows)]
+    TrayClick,
+    #[cfg(windows)]
+    TrayMenu(String),
+}
+
+#[cfg(windows)]
+struct TrayHandle {
+    tray: tray_icon::TrayIcon,
+    toggle_item: muda::MenuItem,
+    _menu: muda::Menu,
 }
 
 #[derive(Deserialize)]
@@ -156,6 +167,53 @@ impl Engine {
         }
     }
 
+    fn request_start_server(&self) {
+        if self.server.is_some() {
+            return;
+        }
+        // If a start is already in flight, don't spawn a duplicate.
+        if self.pending_server.lock().map(|p| p.is_some()).unwrap_or(false) {
+            return;
+        }
+        let st = self.state.clone();
+        let pending = self.pending_server.clone();
+        self.rt.spawn(async move {
+            match start_server(st.clone()).await {
+                Ok((url, srv)) => {
+                    let keys = st
+                        .config
+                        .read()
+                        .unwrap()
+                        .providers
+                        .first()
+                        .map(|p| p.api_keys.clone())
+                        .unwrap_or_default();
+                    if !keys.is_empty() {
+                        st.key_pool.lock().await.sync_keys(&keys);
+                    }
+                    st.log(format!("Server online at {url}"));
+                    if let Ok(mut slot) = pending.lock() {
+                        *slot = Some((url, srv));
+                    }
+                }
+                Err(e) => {
+                    st.log(format!("Server start FAILED: {e}"));
+                    st.log("__SERVER_ERR__".to_string());
+                    st.log(format!("__TOAST_ERR__:Server start failed: {e} (port busy? try a different port)"));
+                }
+            }
+        });
+    }
+
+    fn stop_server_now(&mut self, reason: &str) {
+        if let Some(mut srv) = self.server.take() {
+            srv.stop();
+        }
+        self.server_url.clear();
+        self.state.log(reason);
+        self.emit(self.snapshot());
+    }
+
     fn base_provider(&self) -> ProviderConfig {
         self.state
             .config
@@ -269,6 +327,8 @@ impl Engine {
             "selectedModels": cfg.selected_models,
             "thinking": cfg.thinking_levels,
             "accentColor": cfg.accent_color,
+            "autoStart": cfg.auto_start,
+            "closeToTray": cfg.close_to_tray,
             "configPath": self.state.path.to_string_lossy(),
             "metrics": {
                 "totalRequests": self.state.total_requests.load(std::sync::atomic::Ordering::Relaxed),
@@ -439,44 +499,23 @@ impl Engine {
                 }
             }
             "startServer" => {
-                if self.server.is_some() {
-                    return;
-                }
-                let st = self.state.clone();
-                let pending = self.pending_server.clone();
-                self.rt.spawn(async move {
-                    match start_server(st.clone()).await {
-                        Ok((url, srv)) => {
-                            let keys = st
-                                .config
-                                .read()
-                                .unwrap()
-                                .providers
-                                .first()
-                                .map(|p| p.api_keys.clone())
-                                .unwrap_or_default();
-                            if !keys.is_empty() {
-                                st.key_pool.lock().await.sync_keys(&keys);
-                            }
-                            st.log(format!("Server online at {url}"));
-                            if let Ok(mut slot) = pending.lock() {
-                                *slot = Some((url, srv));
-                            }
-                        }
-                        Err(e) => {
-                            st.log(format!("Server start FAILED: {e}"));
-                            st.log("__SERVER_ERR__".to_string());
-                            st.log(format!("__TOAST_ERR__:Server start failed: {e} (port busy? try a different port)"));
-                        }
-                    }
-                });
+                self.request_start_server();
             }
             "stopServer" => {
-                if let Some(mut srv) = self.server.take() {
-                    srv.stop();
-                }
-                self.server_url.clear();
-                self.state.log("Server stopped by user.");
+                self.stop_server_now("Server stopped by user.");
+            }
+            "setAutoStart" => {
+                let on = msg.data.get("on").and_then(|v| v.as_bool()).unwrap_or(true);
+                let mut cfg = self.state.config.read().unwrap().clone();
+                cfg.auto_start = on;
+                self.state.update_config_and_persist(cfg);
+                self.emit(self.snapshot());
+            }
+            "setCloseToTray" => {
+                let on = msg.data.get("on").and_then(|v| v.as_bool()).unwrap_or(true);
+                let mut cfg = self.state.config.read().unwrap().clone();
+                cfg.close_to_tray = on;
+                self.state.update_config_and_persist(cfg);
                 self.emit(self.snapshot());
             }
             "copy" => {
