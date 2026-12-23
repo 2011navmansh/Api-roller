@@ -23,14 +23,15 @@ fn main() -> anyhow::Result<()> {
 
     // Background config.json hot-reload watcher
     let st_watcher: Arc<SharedState> = state.clone();
+    let (watch_tx, watch_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     rt.spawn(async move {
-        spawn_config_watcher(st_watcher);
+        spawn_config_watcher(st_watcher, Some(watch_tx));
     });
 
     let rt_handle = rt.handle().clone();
 
     // Keeps `rt` alive in main stack frame for the entire WebView lifetime
-    let res = gui::run_gui(state, rt_handle, log_rx);
+    let res = gui::run_gui(state, rt_handle, log_rx, watch_rx);
 
     drop(rt);
     res

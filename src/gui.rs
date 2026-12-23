@@ -116,19 +116,18 @@ impl Engine {
                 if let Some((_, res)) = guard.take() {
                     match res {
                         Ok(list) => {
-                            for (id, _) in &list {
-                                self.fetched_models.retain(|m| &m.id != id);
-                            }
                             let models: Vec<FetchedModel> = list
                                 .into_iter()
                                 .map(|(id, meta_efforts)| FetchedModel { id, meta_efforts })
                                 .collect();
-                            self.state.log(format!("Fetched {} models from provider.", models.len()));
+                            let count = models.len();
+                            self.fetched_models = models;
+                            self.state.log(format!("Fetched {count} models from provider."));
                             self.emit(json!({
                                 "type": "fetchDone",
                                 "ok": true,
-                                "count": models.len(),
-                                "fetched": models.iter().map(|m| json!({"id": m.id, "meta": m.meta_efforts})).collect::<Vec<_>>(),
+                                "count": self.fetched_models.len(),
+                                "fetched": self.fetched_models.iter().map(|m| json!({"id": m.id, "meta": m.meta_efforts})).collect::<Vec<_>>(),
                             }));
                         }
                         Err(e) => {
@@ -181,12 +180,21 @@ impl Engine {
         self.state.update_config_and_persist(cfg);
         let st = self.state.clone();
         self.rt.spawn(async move {
-            let mut pool = st.key_pool.lock().await;
-            if let Some(k) = prioritize {
-                pool.prioritize(&k, &keys);
-            } else {
-                pool.sync_keys(&keys);
+            {
+                let mut pool = st.key_pool.lock().await;
+                if let Some(k) = prioritize {
+                    pool.prioritize(&k, &keys);
+                } else {
+                    pool.sync_keys(&keys);
+                }
             }
+            // Persist exact pool priority order so a restart preserves it
+            let order = st.key_pool.lock().await.ordered_keys.clone();
+            let mut cfg2 = st.config.read().unwrap().clone();
+            if let Some(p) = cfg2.providers.first_mut() {
+                p.api_keys = order;
+            }
+            st.update_config_and_persist(cfg2);
         });
     }
 
@@ -261,6 +269,7 @@ impl Engine {
             "fetched": fetched,
             "selectedModels": cfg.selected_models,
             "thinking": cfg.thinking_levels,
+            "accentColor": cfg.accent_color,
             "configPath": self.state.path.to_string_lossy(),
             "metrics": {
                 "totalRequests": self.state.total_requests.load(std::sync::atomic::Ordering::Relaxed),
@@ -358,18 +367,69 @@ impl Engine {
             }
             "prioritizeKey" => {
                 let target = msg.data.get("raw").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let current = self.base_provider().api_keys;
+                let mut current = self.base_provider().api_keys;
                 if current.contains(&target) {
-                    self.save_keys(current, Some(target.clone()));
-                    self.state.log(format!("Key ...{} prioritized to top of rotation.", tail4(&target)));
-                    self.toast("Key promoted to top priority — cooldowns reset.", "ok");
+                    current.retain(|k| k != &target);
+                    current.insert(0, target.clone());
+                    // Persist priority order into config api_keys (no cooldown reset on reorder)
+                    let mut cfg = self.state.config.read().unwrap().clone();
+                    if let Some(p) = cfg.providers.first_mut() {
+                        p.api_keys = current.clone();
+                    }
+                    self.state.update_config_and_persist(cfg);
+                    let st = self.state.clone();
+                    let order = current.clone();
+                    self.rt.spawn(async move {
+                        let mut pool = st.key_pool.lock().await;
+                        pool.set_order(&order);
+                    });
+                    self.state.log(format!("Key ...{} promoted to Priority #1.", tail4(&target)));
+                    self.toast("Key promoted to priority #1.", "ok");
+                    self.emit(self.snapshot());
+                }
+            }
+            "reorderKeys" => {
+                let order: Vec<String> = msg
+                    .data
+                    .get("order")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                    .unwrap_or_default();
+                let current = self.base_provider().api_keys;
+                if !order.is_empty() && order.len() == current.len() && current.iter().all(|k| order.contains(k)) {
+                    let mut cfg = self.state.config.read().unwrap().clone();
+                    if let Some(p) = cfg.providers.first_mut() {
+                        p.api_keys = order.clone();
+                    }
+                    self.state.update_config_and_persist(cfg);
+                    let st = self.state.clone();
+                    let ord2 = order.clone();
+                    self.rt.spawn(async move {
+                        let mut pool = st.key_pool.lock().await;
+                        pool.set_order(&ord2);
+                    });
                     self.emit(self.snapshot());
                 }
             }
             "clearCooldowns" => {
-                self.save_keys(self.base_provider().api_keys, None);
+                let st = self.state.clone();
+                self.rt.spawn(async move {
+                    let mut pool = st.key_pool.lock().await;
+                    pool.clear_cooldowns();
+                });
                 self.toast("Pool cooldowns reset — all keys ready.", "ok");
                 self.emit(self.snapshot());
+            }
+            "setAccent" => {
+                let color = msg.data.get("color").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                if is_valid_hex_color(&color) {
+                    let mut cfg = self.state.config.read().unwrap().clone();
+                    cfg.accent_color = color.to_lowercase();
+                    self.state.update_config_and_persist(cfg);
+                    self.emit(self.snapshot());
+                } else {
+                    self.toast("Invalid hex colour. Use format #rrggbb.", "warn");
+                }
             }
             "setPort" => {
                 if let Some(port) = msg.data.get("port").and_then(|v| v.as_u64()) {
@@ -538,6 +598,10 @@ impl Engine {
     }
 
     fn run_thinking_detect(&self, models: Vec<String>) {
+        if self.base_provider().api_keys.is_empty() {
+            self.toast("Add at least 1 API key first.", "warn");
+            return;
+        }
         let st = self.state.clone();
         let proxy = self.proxy.clone();
         let count = models.len();
@@ -578,6 +642,10 @@ fn mask_key(k: &str) -> String {
     }
     let prefix: String = chars.iter().take(7).collect();
     format!("{}········{}", prefix, tail4(k))
+}
+
+fn is_valid_hex_color(s: &str) -> bool {
+    s.len() == 7 && s.starts_with('#') && s[1..].chars().all(|c| c.is_ascii_hexdigit())
 }
 
 fn web_data_dir() -> PathBuf {
@@ -638,6 +706,7 @@ pub fn run_gui(
     state: Arc<SharedState>,
     rt_handle: tokio::runtime::Handle,
     mut log_rx: tokio::sync::broadcast::Receiver<String>,
+    mut watch_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
 ) -> anyhow::Result<()> {
     let event_loop = EventLoopBuilder::<BridgeMsg>::with_user_event().build();
     let mut builder = WindowBuilder::new()
@@ -746,7 +815,7 @@ pub fn run_gui(
         })
         .build(&window)?;
 
-    let mut event_loop = event_loop;
+    let event_loop = event_loop;
     event_loop.run(move |event, _target, control_flow| {
         *control_flow = ControlFlow::WaitUntil(
             Instant::now() + Duration::from_millis(120),
@@ -755,7 +824,6 @@ pub fn run_gui(
         match event {
             Event::NewEvents(StartCause::ResumeTimeReached { .. } | StartCause::WaitCancelled { .. }) => {
                 engine.borrow_mut().tick_async();
-                // Update cooldown countdowns in UI every ~1s via lightweight snapshot when running
             }
             Event::UserEvent(BridgeMsg::Js(js)) => {
                 if js == "window.__arTick();" {
@@ -818,6 +886,10 @@ pub fn run_gui(
                 continue;
             }
             engine.borrow().emit(json!({"type": "log", "line": line}));
+        }
+
+        while watch_rx.try_recv().is_ok() {
+            engine.borrow().emit(engine.borrow().snapshot());
         }
     });
 

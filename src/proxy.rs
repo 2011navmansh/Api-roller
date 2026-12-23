@@ -373,17 +373,13 @@ async fn handle_proxy(State(ctx): State<ProxyCtx>, req: Request) -> Response {
         }
 
         // Non-success: 429 / 401 / 403 / 5xx -> cooldown & rotate to next key immediately
-        let retry_after = resp
-            .headers()
-            .get("retry-after")
-            .and_then(|h| h.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok());
-
+        let header_retry = parse_retry_after_headers(resp.headers());
         let err_text = tokio::time::timeout(Duration::from_secs(3), resp.text())
             .await
             .ok()
             .and_then(|r| r.ok())
             .unwrap_or_default();
+        let retry_after = header_retry.or_else(|| parse_retry_after_text(&err_text));
 
         // 400 parameter error -> repair JSON body once and retry SAME key immediately (no cooldown!)
         if status.as_u16() == 400 && !repaired_400 && is_post_json {
@@ -463,7 +459,11 @@ async fn handle_proxy(State(ctx): State<ProxyCtx>, req: Request) -> Response {
         last_error_body = err_text.clone();
         last_status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
 
-        let cd = retry_after.unwrap_or(provider.cooldown_seconds);
+        // Respect upstream retry-after for 429/rate-limit, or provider preset otherwise (cap at 30 days)
+        let cd = retry_after
+            .map(|s| s.clamp(5, 30 * 24 * 3600))
+            .unwrap_or(provider.cooldown_seconds)
+            .max(1);
         ctx.state.log(format!(
             "Key ...{} ERROR {} -> {}s cooldown, switching to next key",
             tail_key(&key),
@@ -622,30 +622,172 @@ fn repair_body_for_400(body: &[u8], err: &str, path: &str) -> Option<Vec<u8>> {
     if changed { serde_json::to_vec(&v).ok() } else { None }
 }
 
+fn parse_retry_after_headers(headers: &axum::http::HeaderMap) -> Option<u64> {
+    for name in ["retry-after-ms", "x-ratelimit-retry-after-ms"] {
+        if let Some(ms) = headers.get(name).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok()) {
+            return Some((ms + 999) / 1000);
+        }
+    }
+    if let Some(s) = headers.get("retry-after").and_then(|v| v.to_str().ok()) {
+        let t = s.trim();
+        if let Ok(sec) = t.parse::<u64>() {
+            return Some(sec);
+        }
+        // HTTP-date (e.g. "Wed, 23 Dec 2026 12:00:00 GMT") via chrono-less rough parse
+        if let Some(sec) = parse_http_date_delay(t) {
+            return Some(sec);
+        }
+    }
+    // reset timestamp headers (seconds or epoch ms)
+    for name in ["x-ratelimit-reset-requests", "x-ratelimit-reset-tokens", "x-ratelimit-reset"] {
+        if let Some(val) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            if let Some(d) = parse_duration_phrase(val) {
+                return Some(d);
+            }
+            if let Ok(n) = val.trim().parse::<u64>() {
+                let now = now_epoch_secs();
+                if n > 1_000_000_000_000 {
+                    let sec = (n + 999) / 1000;
+                    if sec > now { return Some(sec - now); }
+                } else if n > now {
+                    return Some(n - now);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Parse strings like "2h 30m", "6 hours", "45s", "1d 12h", "PT6H" into seconds.
+fn parse_duration_phrase(input: &str) -> Option<u64> {
+    let s = input.trim().to_lowercase();
+    if s.is_empty() { return None; }
+
+    // ISO-8601 duration like PT6H, PT1H30M, P7D
+    if s.starts_with('p') {
+        let mut total = 0u64;
+        let mut num = String::new();
+        for c in s[1..].chars() {
+            if c.is_ascii_digit() || c == '.' {
+                num.push(c);
+            } else {
+                let v: f64 = num.parse().ok()?;
+                num.clear();
+                total += match c {
+                    'd' => (v * 86400.0) as u64,
+                    'h' => (v * 3600.0) as u64,
+                    'm' => (v * 60.0) as u64,
+                    's' => v as u64,
+                    _ => return None,
+                };
+            }
+        }
+        return if total > 0 { Some(total) } else { None };
+    }
+
+    // Scan number + unit pairs, e.g. "retry after 6 hours 12 minutes" or "in 1h 30m"
+    let tokens: Vec<&str> = s.split(|c: char| !c.is_ascii_alphanumeric() && c != '.').filter(|t| !t.is_empty()).collect();
+    let mut total = 0u64;
+    let mut i = 0;
+    while i < tokens.len() {
+        if let Ok(val) = tokens[i].parse::<f64>() {
+            let unit = tokens.get(i + 1).copied().unwrap_or("s");
+            let mult: f64 = if unit.starts_with("ms") || unit == "millisecond" || unit == "milliseconds" {
+                i += 1; 0.001
+            } else if unit.starts_with("sec") || unit == "s" {
+                if i + 1 < tokens.len() { i += 1; }
+                1.0
+            } else if unit.starts_with("min") || unit == "m" {
+                if i + 1 < tokens.len() { i += 1; }
+                60.0
+            } else if unit.starts_with("h") {
+                if i + 1 < tokens.len() { i += 1; }
+                3600.0
+            } else if unit.starts_with("d") {
+                if i + 1 < tokens.len() { i += 1; }
+                86400.0
+            } else if unit.starts_with("week") || unit.starts_with("wk") {
+                if i + 1 < tokens.len() { i += 1; }
+                604800.0
+            } else {
+                1.0
+            };
+            total += (val * mult).round() as u64;
+        }
+        i += 1;
+    }
+    if total > 0 { Some(total) } else { None }
+}
+
+fn parse_retry_after_text(body: &str) -> Option<u64> {
+    let low = body.to_lowercase();
+    let markers = ["try again after ", "try again in ", "retry after ", "retry in ", "resets in ", "reset after ", "available in ", "after "];
+    for m in markers {
+        if let Some(pos) = low.find(m) {
+            let rest = &low[pos + m.len()..(pos + m.len() + 90).min(low.len())];
+            if let Some(sec) = parse_duration_phrase(rest) {
+                if sec > 0 { return Some(sec.min(30 * 24 * 3600)); }
+            }
+        }
+    }
+    None
+}
+
+fn parse_http_date_delay(date_str: &str) -> Option<u64> {
+    // Minimal IMF-fixdate parser: "Wed, 23 Dec 2026 12:00:00 GMT"
+    let parts: Vec<&str> = date_str.split_whitespace().collect();
+    if parts.len() < 5 { return None; }
+    let day: i64 = parts[1].parse().ok()?;
+    let months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    let mon = (months.iter().position(|m| m.eq_ignore_ascii_case(parts[2]))? + 1) as i64;
+    let year: i64 = parts[3].parse().ok()?;
+    let hms: Vec<u64> = parts[4].split(':').filter_map(|x| x.parse().ok()).collect();
+    if hms.len() != 3 { return None; }
+    // days from civil algorithm (Howard Hinnant)
+    let y = year - if mon <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = mon + if mon > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let target_epoch = (days * 86400 + hms[0] as i64 * 3600 + hms[1] as i64 * 60 + hms[2] as i64) as u64;
+    let now = now_epoch_secs();
+    if target_epoch > now { Some(target_epoch - now) } else { None }
+}
+
 fn map_effort(req: &str, supported: &[String]) -> Option<String> {
-    if supported.is_empty() {
-        return None;
+    let real: Vec<&String> = supported.iter().filter(|s| s.as_str() != "default").collect();
+    if real.is_empty() {
+        return Some("default".to_string());
     }
     let req_n = normalize_level(req);
     if req_n == "default" {
-        return Some(supported[0].clone());
+        return Some("default".to_string());
     }
-    for s in supported {
+    for s in &real {
         if normalize_level(s) == req_n {
-            return Some(s.clone());
+            return Some((*s).clone());
         }
     }
-    // Clamp to nearest lower supported, or lowest available
+    // Clamp to nearest lower supported, or closest available
     let target_rank = effort_rank(&req_n);
-    let mut best = supported[0].clone();
+    let mut best = real[0].clone();
     let mut best_diff = i32::MAX;
-    for s in supported {
+    for s in &real {
         let d = (effort_rank(s) - target_rank).abs();
         // Prefer lower effort on tie to be conservative
         let score = if effort_rank(s) <= target_rank { d } else { d + 100 };
         if score < best_diff {
             best_diff = score;
-            best = s.clone();
+            best = (*s).clone();
         }
     }
     Some(best)

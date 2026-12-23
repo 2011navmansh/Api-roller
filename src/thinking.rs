@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::config::{SharedState, normalize_base_url};
 
-const CANDIDATE_EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+const CANDIDATE_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 fn is_non_reasoning_kind(id: &str) -> bool {
     let low = id.to_lowercase();

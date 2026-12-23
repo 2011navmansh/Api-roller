@@ -26,7 +26,7 @@
         <span class="brand-mark" aria-hidden="true">
           <svg viewBox="0 0 28 28" fill="none">
             <rect x="1" y="1" width="26" height="26" rx="6" stroke="currentColor" stroke-opacity=".22" />
-            <path d="M8 8v12M14 8v12M20 8v12M8 14h12" stroke="#d8ff3e" stroke-width="2.4" stroke-linecap="round" />
+            <path d="M8 8v12M14 8v12M20 8v12M8 14h12" stroke="var(--lime)" stroke-width="2.4" stroke-linecap="round" />
           </svg>
         </span>
         <span class="brand-name">API&nbsp;ROLLER</span>
@@ -40,6 +40,13 @@
           <svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
         </button>
       </div>
+
+      <nav class="tb-nav" aria-label="Main navigation">
+        <button class="tb-tab active" id="navConsoleBtn" data-page="console">Console</button>
+        <button class="tb-tab" id="navSettingsBtn" data-page="settings">
+          Settings
+        </button>
+      </nav>
 
       <div class="tb-controls">
         <button class="win-btn" id="winMin" title="Minimize" aria-label="Minimize">
@@ -55,7 +62,8 @@
     </header>
 
     <!-- ================= WORKSPACE ================= -->
-    <div class="workspace">
+    <div class="workspace" id="consolePage">
+      <div class="sidebar-foot-links" style="display:none;"></div>
       <!-- SIDEBAR -->
       <aside class="sidebar">
         <section class="side-section server-section">
@@ -97,7 +105,7 @@
             <div class="field-block">
               <label class="field-label" for="cooldownInput"><span>Cooldown</span><span class="unit" id="cooldownTotalLabel">45s total</span></label>
               <div class="cd-input-group">
-                <input class="text-input mono" id="cooldownInput" type="number" min="1" max="604800" step="1" value="45" />
+                <input class="text-input mono" id="cooldownInput" type="number" min="1" max="2592000" step="1" value="45" />
                 <select class="text-input cd-unit-select" id="cooldownUnit" aria-label="Cooldown unit">
                   <option value="1">sec</option>
                   <option value="60">min</option>
@@ -318,6 +326,86 @@
           </section>
         </div>
       </main>
+    </div>
+
+    <!-- ================= SETTINGS PAGE ================= -->
+    <div class="settings-page" id="settingsPage" style="display:none;">
+      <div class="settings-scroll">
+        <div class="settings-inner">
+          <div class="settings-header">
+            <div>
+              <h1 class="settings-title">Settings</h1>
+              <p class="settings-sub">Personalize the console appearance and view application info.</p>
+            </div>
+          </div>
+
+          <!-- THEME -->
+          <section class="settings-card">
+            <div class="sc-head">
+              <h2 class="sc-title">Theme colour</h2>
+              <span class="sc-hint">Accent colour applies across the whole interface and is saved to config.json.</span>
+            </div>
+
+            <div class="theme-swatches" id="themeSwatches">
+              <button class="swatch" data-color="#d8ff3e" style="--sw:#d8ff3e;"><span class="sw-dot"></span><span class="sw-name">Lime</span></button>
+              <button class="swatch" data-color="#4da3ff" style="--sw:#4da3ff;"><span class="sw-dot"></span><span class="sw-name">Blue</span></button>
+              <button class="swatch" data-color="#38e8d6" style="--sw:#38e8d6;"><span class="sw-dot"></span><span class="sw-name">Cyan</span></button>
+              <button class="swatch" data-color="#b78cff" style="--sw:#b78cff;"><span class="sw-dot"></span><span class="sw-name">Violet</span></button>
+              <button class="swatch" data-color="#ff9f43" style="--sw:#ff9f43;"><span class="sw-dot"></span><span class="sw-name">Amber</span></button>
+              <button class="swatch" data-color="#ff6b9d" style="--sw:#ff6b9d;"><span class="sw-dot"></span><span class="sw-name">Rose</span></button>
+              <button class="swatch" data-color="#ff5d5d" style="--sw:#ff5d5d;"><span class="sw-dot"></span><span class="sw-name">Red</span></button>
+            </div>
+
+            <div class="custom-color-row">
+              <label class="color-picker-wrap" title="Pick a custom colour">
+                <input type="color" id="customColorPicker" value="#4da3ff" />
+              </label>
+              <div class="cc-fields">
+                <label class="field-label" for="customColorHex"><span>Custom colour (HEX)</span></label>
+                <div class="input-row">
+                  <input class="text-input mono" id="customColorHex" type="text" value="#d8ff3e" placeholder="#4da3ff" maxlength="7" spellcheck="false" />
+                  <button class="btn accent" id="applyCustomColorBtn">Apply</button>
+                </div>
+              </div>
+              <div class="theme-preview">
+                <div class="tp-bar"><span class="tp-pill" id="previewPill">Accent preview</span><span class="tp-dot" id="previewDot"></span></div>
+                <div class="tp-line"></div>
+              </div>
+            </div>
+          </section>
+
+          <!-- CONNECTION / ENDPOINT INFO -->
+          <section class="settings-card">
+            <div class="sc-head">
+              <h2 class="sc-title">Local endpoint</h2>
+              <span class="sc-hint">Use this base URL in Kilo Code, Open Code, Claude Code or any OpenAI-compatible client.</span>
+            </div>
+            <div class="endpoint-copy-box">
+              <code id="settingsEndpoint">http://127.0.0.1:8787/v1</code>
+              <button class="btn subtle sm" id="settingsCopyUrlBtn">Copy URL</button>
+            </div>
+            <div class="kv-grid">
+              <div class="kv"><span>API key</span><strong>Any value (ignored by local relay)</strong></div>
+              <div class="kv"><span>Config file</span><strong class="mono" id="settingsConfigPath">config.json</strong></div>
+            </div>
+          </section>
+
+          <!-- CREDITS -->
+          <section class="settings-card credits-card">
+            <div class="credits-glow"></div>
+            <div class="credits-content">
+              <span class="eyebrow">Credits &amp; developer</span>
+              <div class="credit-name">Navmansh_sen23</div>
+              <p class="credit-desc">Designed &amp; built for multi-agent API key rotation — single local OpenAI-compatible endpoint with automatic failover, cooldown scheduling and thinking-level auto-detection.</p>
+              <div class="credit-meta">
+                <span>API Roller v0.1.0</span>
+                <span class="sep">·</span>
+                <span>Rust + native WebView2</span>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
     </div>
 
     <!-- ================= CONSOLE ================= -->

@@ -47,6 +47,10 @@ impl Default for ProviderConfig {
     }
 }
 
+fn default_accent_color() -> String {
+    "#d8ff3e".to_string()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_host")]
@@ -63,6 +67,8 @@ pub struct AppConfig {
     /// model id -> provider index in `providers`
     #[serde(default)]
     pub model_provider: HashMap<String, usize>,
+    #[serde(default = "default_accent_color")]
+    pub accent_color: String,
 }
 
 impl Default for AppConfig {
@@ -74,6 +80,7 @@ impl Default for AppConfig {
             selected_models: Vec::new(),
             thinking_levels: HashMap::new(),
             model_provider: HashMap::new(),
+            accent_color: default_accent_color(),
         }
     }
 }
@@ -121,8 +128,17 @@ impl AppConfig {
     }
 
     pub fn save(&self, path: &PathBuf) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         let pretty = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, pretty)?;
+        // Atomic write via temp file + rename so hot-reload never reads a half-written file
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, pretty)?;
+        if std::fs::rename(&tmp, path).is_err() {
+            std::fs::write(path, serde_json::to_string_pretty(self)?)?;
+            let _ = std::fs::remove_file(&tmp);
+        }
         Ok(())
     }
 
@@ -161,44 +177,35 @@ pub struct KeyPoolState {
 
 impl KeyPoolState {
     pub fn sync_keys(&mut self, current_keys: &[String]) {
-        // Detect brand-new or changed keys: any key not previously seen gets top priority
         let new_keys: Vec<String> = current_keys
             .iter()
-            .filter(|k| !self.last_seen_keys.contains(k))
+            .filter(|k| !self.ordered_keys.contains(k))
             .cloned()
             .collect();
 
-        let keys_changed = self.last_seen_keys != current_keys;
-
-        if self.ordered_keys != current_keys || !new_keys.is_empty() || !self.last_seen_keys.is_empty() && !keys_changed {
-            // Rebuild preserving priority for previously known keys that still exist
-            self.ordered_keys.retain(|k| current_keys.contains(k));
-            for k in current_keys {
-                if !self.ordered_keys.contains(k) {
-                    self.ordered_keys.push(k.clone());
-                }
+        // Preserve existing priority order; drop removed keys; append unknowns in order
+        self.ordered_keys.retain(|k| current_keys.contains(k));
+        for k in current_keys {
+            if !self.ordered_keys.contains(k) {
+                self.ordered_keys.push(k.clone());
             }
         }
 
-        if !new_keys.is_empty() {
-            // Put newest key(s) at the very front, newest added last goes first
-            let mut front = new_keys.clone();
+        if !new_keys.is_empty() && !self.last_seen_keys.is_empty() {
+            // Newly added keys go straight to priority #1 (most recent first), without
+            // wiping cooldowns of the existing pool.
+            let mut front = new_keys;
             front.reverse();
-            let rest: Vec<String> = self
-                .ordered_keys
-                .iter()
-                .filter(|k| !front.contains(k))
-                .cloned()
-                .collect();
-            front.extend(rest);
-            self.ordered_keys = front;
-            self.cursor = 0;
-            self.cooldowns.clear();
-        } else if self.last_seen_keys.is_empty() && !self.ordered_keys.is_empty() {
+            let front_set = front.clone();
+            let mut combined = front;
+            combined.extend(self.ordered_keys.drain(..).filter(|k| !front_set.contains(k)));
+            self.ordered_keys = combined;
             self.cursor = 0;
         }
 
-        self.last_seen_keys = current_keys.to_vec();
+        self.cursor = if self.ordered_keys.is_empty() { 0 } else { self.cursor % self.ordered_keys.len() };
+        self.cooldowns.retain(|k, _| current_keys.contains(k));
+        self.last_seen_keys = self.ordered_keys.clone();
     }
 
     pub fn prioritize(&mut self, key: &str, all_keys: &[String]) {
@@ -210,8 +217,32 @@ impl KeyPoolState {
             }
         }
         self.cursor = 0;
+        self.last_seen_keys = self.ordered_keys.clone();
+    }
+
+    pub fn set_order(&mut self, order: &[String]) {
+        let mut next: Vec<String> = Vec::with_capacity(order.len());
+        for k in order {
+            if self.ordered_keys.contains(k) && !next.contains(k) {
+                next.push(k.clone());
+            }
+        }
+        for k in &self.ordered_keys {
+            if !next.contains(k) {
+                next.push(k.clone());
+            }
+        }
+        self.ordered_keys = next;
+        self.cursor = 0;
+        self.last_seen_keys = self.ordered_keys.clone();
+    }
+
+    pub fn clear_cooldowns(&mut self) {
         self.cooldowns.clear();
-        self.last_seen_keys = all_keys.to_vec();
+        for st in self.stats.values_mut() {
+            st.cooldown_until = None;
+            st.cooldown_total_secs = 0;
+        }
     }
 
     pub fn next_key(&mut self, _cooldown_secs: u64, exclude: &[String]) -> Option<String> {
@@ -291,17 +322,10 @@ pub struct SharedState {
     pub path: PathBuf,
     pub log_tx: tokio::sync::broadcast::Sender<String>,
     pub log_history: std::sync::Mutex<Vec<String>>,
-    pub started_at: Instant,
     pub total_requests: std::sync::atomic::AtomicU64,
     pub rotations: std::sync::atomic::AtomicU64,
     pub active_requests: std::sync::atomic::AtomicU64,
     pub last_active_key: std::sync::Mutex<String>,
-}
-
-impl SharedState {
-    pub fn uptime_secs(&self) -> u64 {
-        self.started_at.elapsed().as_secs()
-    }
 }
 
 impl SharedState {
@@ -313,7 +337,6 @@ impl SharedState {
             path,
             log_tx: tx,
             log_history: std::sync::Mutex::new(Vec::new()),
-            started_at: Instant::now(),
             total_requests: std::sync::atomic::AtomicU64::new(0),
             rotations: std::sync::atomic::AtomicU64::new(0),
             active_requests: std::sync::atomic::AtomicU64::new(0),
@@ -323,7 +346,7 @@ impl SharedState {
     }
 
     pub fn log(&self, msg: impl Into<String>) {
-        let line = format!("{}  {}", chrono_like_timestamp(), msg.into());
+        let line = msg.into();
         if let Ok(mut h) = self.log_history.lock() {
             h.push(line.clone());
             if h.len() > 600 {
@@ -338,18 +361,9 @@ impl SharedState {
         if let Err(e) = cfg.save(&self.path) {
             self.log(format!("Config save error: {e}"));
         }
+        // Keep key_order synced from current pool order so restarts preserve manual priority
         *self.config.write().unwrap() = cfg;
-    }
-}
-
-fn chrono_like_timestamp() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let s = secs % 86400;
-    format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
-}
+    }}
 
 pub fn normalize_base_url(url: &str) -> String {
     let mut u = url.trim().trim_end_matches('/').to_string();
@@ -365,32 +379,48 @@ pub fn normalize_base_url(url: &str) -> String {
 }
 
 /// Background watcher: reload config.json if user edits it externally (~1s check).
-pub fn spawn_config_watcher(state: Arc<SharedState>) {
+/// Ignores mtime changes caused by the app's own `update_config_and_persist` saves.
+pub fn spawn_config_watcher(state: Arc<SharedState>, notify_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>) {
     tokio::spawn(async move {
-        let mut last_modified = std::fs::metadata(&state.path)
-            .and_then(|m| m.modified())
-            .ok();
+        let mut last_known_text = std::fs::read_to_string(&state.path).unwrap_or_default();
         let mut interval = tokio::time::interval(Duration::from_millis(1000));
         loop {
             interval.tick().await;
-            let mtime = std::fs::metadata(&state.path).and_then(|m| m.modified()).ok();
-            if mtime != last_modified {
-                if let Ok(text) = std::fs::read_to_string(&state.path) {
-                    if let Ok(new_cfg) = serde_json::from_str::<AppConfig>(&text) {
-                        let old_cfg = state.config.read().unwrap().clone();
-                        if new_cfg.providers.iter().map(|p| &p.api_keys).collect::<Vec<_>>()
-                            != old_cfg.providers.iter().map(|p| &p.api_keys).collect::<Vec<_>>()
-                        {
-                            let mut pool = state.key_pool.lock().await;
-                            if let Some(p) = new_cfg.providers.first() {
-                                pool.sync_keys(&p.api_keys);
+            let Ok(text) = std::fs::read_to_string(&state.path) else { continue };
+            if text == last_known_text {
+                continue;
+            }
+            if let Ok(new_cfg) = serde_json::from_str::<AppConfig>(&text) {
+                let old_cfg = state.config.read().unwrap().clone();
+                let keys_changed = new_cfg.providers.iter().map(|p| &p.api_keys).collect::<Vec<_>>()
+                    != old_cfg.providers.iter().map(|p| &p.api_keys).collect::<Vec<_>>();
+                {
+                    let mut pool = state.key_pool.lock().await;
+                    if let Some(p) = new_cfg.providers.first() {
+                        pool.sync_keys(&p.api_keys);
+                        if keys_changed {
+                            // Detect edited key on same line position: if key count same but a slot changed,
+                            // move the new value in that slot to priority #1 immediately.
+                            if let Some(old_p) = old_cfg.providers.first() {
+                                if old_p.api_keys.len() == p.api_keys.len() {
+                                    for (idx, k) in p.api_keys.iter().enumerate() {
+                                        if &old_p.api_keys[idx] != k {
+                                            pool.prioritize(k, &p.api_keys);
+                                        }
+                                    }
+                                }
                             }
-                            state.log("External config.json key change detected -> newest key moved to top priority");
                         }
-                        *state.config.write().unwrap() = new_cfg;
                     }
                 }
-                last_modified = mtime;
+                if keys_changed {
+                    state.log("External config.json key change detected -> newest key moved to top priority");
+                }
+                *state.config.write().unwrap() = new_cfg;
+                last_known_text = text;
+                if let Some(tx) = &notify_tx {
+                    let _ = tx.send(());
+                }
             }
         }
     });
