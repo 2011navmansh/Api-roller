@@ -11,7 +11,7 @@ RequestExecutionLevel admin
 !define MUI_ICON "assets\icon.ico"
 !define MUI_UNICON "assets\icon.ico"
 !define MUI_WELCOMEPAGE_TITLE "Welcome to API Roller Setup"
-!define MUI_WELCOMEPAGE_TEXT "This wizard will install API Roller on your computer.$\r$\n$\r$\nAPI Roller creates a single local OpenAI-compatible endpoint that rotates across all of your API keys automatically.$\r$\n$\r$\nClick Next to continue."
+!define MUI_WELCOMEPAGE_TEXT "This wizard will install API Roller on your computer.$\r$\n$\r$\nAPI Roller creates a single local OpenAI-compatible endpoint that shares requests across all of your API keys in round-robin order.$\r$\n$\r$\nClick Next to continue."
 !define MUI_FINISHPAGE_TITLE "API Roller Installed"
 !define MUI_FINISHPAGE_TEXT "API Roller has been installed on your computer.$\r$\n$\r$\nLaunch it from the Desktop or Start Menu shortcut, or click Finish below to start it now."
 !define MUI_FINISHPAGE_RUN "$INSTDIR\api_roller.exe"

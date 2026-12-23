@@ -126,7 +126,7 @@
           </button>
 
           <p class="micro-note" id="failoverNote">
-            Keys rotate ONLY on "Daily limit reached / no permanent credit" errors (key enters cooldown and switches). All other API errors pass straight through — no TTFB cutoff.
+            Keys are used in round-robin order. Upstream errors pass straight through to the client — no automatic key skip, no failover and no TTFB cutoff.
           </p>
         </section>
 
@@ -136,8 +136,8 @@
           <span class="eyebrow">Rotation policy</span>
           <ul class="policy-list">
             <li><span class="p-idx">01</span><span>Newest key added to the pool goes straight to <strong>Priority #1</strong>.</span></li>
-            <li><span class="p-idx">02</span><span>Round-robin across healthy keys that are not on cooldown.</span></li>
-            <li><span class="p-idx">03</span><span>Auto-skip on daily-limit ("no permanent credit") error; key returns when cooldown ends.</span></li>
+            <li><span class="p-idx">02</span><span>Round-robin across all keys in priority order.</span></li>
+            <li><span class="p-idx">03</span><span>No auto-skip: whatever the upstream returns is passed straight back to the client.</span></li>
           </ul>
         </section>
 
@@ -403,7 +403,7 @@
             <div class="credits-content">
               <span class="eyebrow">Credits &amp; developer</span>
               <div class="credit-name">Navmansh_sen23</div>
-              <p class="credit-desc">Designed &amp; built for multi-agent API key rotation — single local OpenAI-compatible endpoint with automatic failover, cooldown scheduling and thinking-level auto-detection.</p>
+              <p class="credit-desc">Designed &amp; built for multi-agent API key pooling — single local OpenAI-compatible endpoint with round-robin key selection and thinking-level auto-detection.</p>
               <div class="credit-meta">
                 <span>API Roller v0.1.0</span>
                 <span class="sep">·</span>

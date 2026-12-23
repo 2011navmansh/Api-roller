@@ -59,8 +59,6 @@ pub async fn fetch_models(
 }
 
 fn extract_meta_efforts(m: &Value) -> Option<Vec<String>> {
-    // OpenRouter / some providers: supported_parameters contains reasoning_effort
-    // Some providers also provide `reasoning` object or `supported_reasoning_efforts`
     if let Some(arr) = m.get("supported_reasoning_efforts").and_then(|v| v.as_array()) {
         let list: Vec<String> = arr
             .iter()
@@ -164,7 +162,8 @@ async fn detect_one(
         });
 
         let mut got_resp = false;
-        for _ in 0..keys.len().min(3).max(1) {
+        let attempts = keys.len().min(3).max(1);
+        for _ in 0..attempts {
             let i = key_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % keys.len();
             let key = &keys[i];
             let res = tokio::time::timeout(
@@ -185,7 +184,6 @@ async fn detect_one(
                     if status == 200 {
                         found.push(eff.to_string());
                     } else if status == 401 || status == 403 || status == 429 {
-                        // Key problem, try next key
                         continue;
                     } else {
                         if let Some(parsed) = parse_supported_from_error(&text) {
@@ -199,7 +197,7 @@ async fn detect_one(
                     }
                     break;
                 }
-                _ => continue, // timeout or network err -> try next key
+                _ => continue,
             }
         }
         if !got_resp {
@@ -215,7 +213,6 @@ async fn detect_one(
         return vec!["low".to_string(), "medium".to_string(), "high".to_string()];
     }
 
-    // Put default marker first if low/medium/high exist, sorted logically
     let ordered = ["low", "medium", "high", "xhigh", "max"];
     let mut sorted: Vec<String> = Vec::new();
     for k in ordered {
@@ -236,7 +233,6 @@ fn parse_supported_from_error(text: &str) -> Option<Vec<String>> {
     if !low.contains("reasoning_effort") && !low.contains("effort") {
         return None;
     }
-    // Look for lists like: ["low", "medium", "high"] or one of low, medium, high
     let mut found = Vec::new();
     for cand in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
         if low.contains(&format!("\"{cand}\"")) || low.contains(&format!("'{cand}'")) {
@@ -250,4 +246,85 @@ fn parse_supported_from_error(text: &str) -> Option<Vec<String>> {
         return Some(found);
     }
     None
+}
+
+/// Clamp the client's requested reasoning_effort into the model's supported levels.
+pub fn rewrite_chat_body(body: &[u8], model: &str, levels: &[String]) -> anyhow::Result<Vec<u8>> {
+    let mut val: Value = serde_json::from_slice(body)?;
+    let Some(obj) = val.as_object_mut() else {
+        return Ok(body.to_vec());
+    };
+
+    let supported: Vec<String> = levels
+        .iter()
+        .filter(|l| l.as_str() != "default")
+        .map(|l| l.to_lowercase())
+        .collect();
+
+    // Clamp `reasoning_effort` (or nested `reasoning.effort`)
+    let requested = obj
+        .get("reasoning_effort")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_lowercase())
+        .or_else(|| {
+            obj.get("reasoning")
+                .and_then(|r| r.get("effort"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_lowercase())
+        });
+
+    if let Some(req) = requested {
+        let mapped = if supported.is_empty() {
+            None
+        } else if supported.contains(&req) {
+            Some(req.clone())
+        } else {
+            Some(clamp_effort(&req, &supported))
+        };
+        if let Some(m) = mapped {
+            if obj.contains_key("reasoning_effort") {
+                obj.insert("reasoning_effort".to_string(), Value::String(m.clone()));
+            }
+            if let Some(reasoning) = obj.get_mut("reasoning").and_then(|r| r.as_object_mut()) {
+                if reasoning.contains_key("effort") {
+                    reasoning.insert("effort".to_string(), Value::String(m));
+                }
+            }
+        }
+    }
+
+    // Some models reject reasoning_effort entirely (only "default" known).
+    if levels.len() == 1 && levels[0] == "default" {
+        obj.remove("reasoning_effort");
+        if let Some(reasoning) = obj.get_mut("reasoning").and_then(|r| r.as_object_mut()) {
+            reasoning.remove("effort");
+        }
+    }
+
+    let _ = model;
+    Ok(serde_json::to_vec(&val)?)
+}
+
+fn clamp_effort(req: &str, supported: &[String]) -> String {
+    let order = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    let req_rank = order.iter().position(|x| *x == req).unwrap_or(3);
+    // Pick the highest supported level that does not exceed the request; else the lowest supported.
+    let mut best: Option<(usize, &String)> = None;
+    for s in supported {
+        let rank = order.iter().position(|x| *x == s.as_str()).unwrap_or(3);
+        if rank <= req_rank && best.map(|(r, _)| rank > r).unwrap_or(true) {
+            best = Some((rank, s));
+        }
+    }
+    if let Some((_, s)) = best {
+        return s.clone();
+    }
+    let mut lowest: Option<(usize, &String)> = None;
+    for s in supported {
+        let rank = order.iter().position(|x| *x == s.as_str()).unwrap_or(3);
+        if lowest.map(|(r, _)| rank < r).unwrap_or(true) {
+            lowest = Some((rank, s));
+        }
+    }
+    lowest.map(|(_, s)| s.clone()).unwrap_or_else(|| req.to_string())
 }

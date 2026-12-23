@@ -36,17 +36,6 @@ enum WinAction {
 enum BridgeMsg {
     Js(String),
     Win(WinAction),
-    #[cfg(windows)]
-    TrayClick,
-    #[cfg(windows)]
-    TrayMenu(String),
-}
-
-#[cfg(windows)]
-struct TrayHandle {
-    tray: tray_icon::TrayIcon,
-    toggle_item: muda::MenuItem,
-    _menu: muda::Menu,
 }
 
 #[derive(Deserialize)]
@@ -71,7 +60,7 @@ struct Engine {
     server_url: String,
     pending_server: Arc<Mutex<Option<(String, RunningServer)>>>,
     last_fetch: Arc<Mutex<Option<FetchOutcome>>>,
-    last_cd_push: Instant,
+    last_push: Instant,
     proxy: EventLoopProxy<BridgeMsg>,
 }
 
@@ -89,7 +78,7 @@ impl Engine {
             server_url: String::new(),
             pending_server: Arc::new(Mutex::new(None)),
             last_fetch: Arc::new(Mutex::new(None)),
-            last_cd_push: Instant::now(),
+            last_push: Instant::now(),
             proxy,
         }
     }
@@ -155,14 +144,8 @@ impl Engine {
             self.emit(self.snapshot());
         }
 
-        let has_cooldown = self
-            .state
-            .key_pool
-            .try_lock()
-            .map(|p| p.stats.values().any(|s| s.cooldown_until.map(|u| u > Instant::now()).unwrap_or(false)))
-            .unwrap_or(false);
-        if (has_cooldown || self.server.is_some()) && self.last_cd_push.elapsed() >= Duration::from_secs(1) {
-            self.last_cd_push = Instant::now();
+        if self.server.is_some() && self.last_push.elapsed() >= Duration::from_secs(1) {
+            self.last_push = Instant::now();
             self.emit(self.snapshot());
         }
     }
@@ -198,15 +181,16 @@ impl Engine {
                 }
                 Err(e) => {
                     st.log(format!("Server start FAILED: {e}"));
-                    st.log("__SERVER_ERR__".to_string());
-                    st.log(format!("__TOAST_ERR__:Server start failed: {e} (port busy? try a different port)"));
+                    st.log(format!(
+                        "__TOAST_ERR__:Server start failed: {e} (port busy? try a different port)"
+                    ));
                 }
             }
         });
     }
 
     fn stop_server_now(&mut self, reason: &str) {
-        if let Some(mut srv) = self.server.take() {
+        if let Some(srv) = self.server.take() {
             srv.stop();
         }
         self.server_url.clear();
@@ -259,7 +243,6 @@ impl Engine {
     fn snapshot(&self) -> Value {
         let cfg = self.state.config.read().unwrap().clone();
         let p = cfg.providers.first().cloned().unwrap_or_default();
-        let now = Instant::now();
         let pool = self.state.key_pool.try_lock().ok();
 
         let keys: Vec<Value> = p
@@ -270,8 +253,6 @@ impl Engine {
                 let mut rank = idx;
                 let mut ok = 0u64;
                 let mut fail = 0u64;
-                let mut cd_left = 0u64;
-                let mut cd_total = 0u64;
                 let mut last_err = String::new();
                 if let Some(pool) = &pool {
                     if let Some(pos) = pool.ordered_keys.iter().position(|ok_k| ok_k == k) {
@@ -281,12 +262,6 @@ impl Engine {
                         ok = st.ok;
                         fail = st.fail;
                         last_err = st.last_error.clone();
-                        if let Some(until) = st.cooldown_until {
-                            if until > now {
-                                cd_left = (until - now).as_secs() + 1;
-                            }
-                        }
-                        cd_total = st.cooldown_total_secs;
                     }
                 }
                 json!({
@@ -296,8 +271,8 @@ impl Engine {
                     "rank": rank,
                     "ok": ok,
                     "fail": fail,
-                    "cooldownLeft": cd_left,
-                    "cooldownTotal": cd_total,
+                    "cooldownLeft": 0,
+                    "cooldownTotal": 0,
                     "lastError": last_err,
                 })
             })
@@ -375,7 +350,6 @@ impl Engine {
                 }
                 cfg.providers[0].base_url = normalize_base_url(base);
                 if let Some(c) = cooldown {
-                    // Allow up to 30 days so 6h / 12h / daily / weekly presets work
                     cfg.providers[0].cooldown_seconds = c.clamp(5, 30 * 24 * 3600);
                 }
                 let saved_base = cfg.providers[0].base_url.clone();
@@ -426,7 +400,6 @@ impl Engine {
                 if current.contains(&target) {
                     current.retain(|k| k != &target);
                     current.insert(0, target.clone());
-                    // Persist priority order into config api_keys (no cooldown reset on reorder)
                     let mut cfg = self.state.config.read().unwrap().clone();
                     if let Some(p) = cfg.providers.first_mut() {
                         p.api_keys = current.clone();
@@ -470,9 +443,12 @@ impl Engine {
                 let st = self.state.clone();
                 self.rt.spawn(async move {
                     let mut pool = st.key_pool.lock().await;
-                    pool.clear_cooldowns();
+                    for s in pool.stats.values_mut() {
+                        s.fail = 0;
+                        s.last_error.clear();
+                    }
                 });
-                self.toast("Pool cooldowns reset — all keys ready.", "ok");
+                self.toast("Key stats reset.", "ok");
                 self.emit(self.snapshot());
             }
             "setAccent" => {
@@ -835,20 +811,14 @@ pub fn run_gui(
 
     let event_loop = event_loop;
     event_loop.run(move |event, _target, control_flow| {
-        *control_flow = ControlFlow::WaitUntil(
-            Instant::now() + Duration::from_millis(120),
-        );
+        *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(120));
 
         match event {
             Event::NewEvents(StartCause::ResumeTimeReached { .. } | StartCause::WaitCancelled { .. }) => {
                 engine.borrow_mut().tick_async();
             }
             Event::UserEvent(BridgeMsg::Js(js)) => {
-                if js == "window.__arTick();" {
-                    let _ = webview.evaluate_script("window.__arTick && window.__arTick();");
-                } else {
-                    let _ = webview.evaluate_script(&js);
-                }
+                let _ = webview.evaluate_script(&js);
             }
             Event::UserEvent(BridgeMsg::Win(action)) => match action {
                 WinAction::Min => window.set_minimized(true),
@@ -862,7 +832,7 @@ pub fn run_gui(
                     let _ = webview.evaluate_script(&js);
                 }
                 WinAction::Close => {
-                    if let Some(mut s) = engine.borrow_mut().server.take() {
+                    if let Some(s) = engine.borrow_mut().server.take() {
                         s.stop();
                     }
                     *control_flow = ControlFlow::Exit;
@@ -886,7 +856,7 @@ pub fn run_gui(
                 }
             },
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                if let Some(mut s) = engine.borrow_mut().server.take() {
+                if let Some(s) = engine.borrow_mut().server.take() {
                     s.stop();
                 }
                 std::process::exit(0);
@@ -898,9 +868,6 @@ pub fn run_gui(
             if line.starts_with("__TOAST_ERR__:") {
                 let msg = line.trim_start_matches("__TOAST_ERR__:");
                 engine.borrow().toast(msg, "err");
-                continue;
-            }
-            if line.contains("__SERVER_ERR__") {
                 continue;
             }
             engine.borrow().emit(json!({"type": "log", "line": line}));

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::Mutex;
 
 fn default_cooldown() -> u64 {
@@ -14,6 +14,15 @@ fn default_port() -> u16 {
 fn default_host() -> String {
     "127.0.0.1".to_string()
 }
+fn default_provider_name() -> String {
+    "Provider 1".to_string()
+}
+fn default_accent_color() -> String {
+    "#d8ff3e".to_string()
+}
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ProviderConfig {
@@ -22,12 +31,9 @@ pub struct ProviderConfig {
     pub base_url: String,
     #[serde(default)]
     pub api_keys: Vec<String>,
+    /// Kept for config.json / UI compatibility. Keys never cool down automatically.
     #[serde(default = "default_cooldown")]
     pub cooldown_seconds: u64,
-}
-
-fn default_provider_name() -> String {
-    "Provider 1".to_string()
 }
 
 impl Default for ProviderConfig {
@@ -36,13 +42,9 @@ impl Default for ProviderConfig {
             name: default_provider_name(),
             base_url: "https://api.openai.com/v1".to_string(),
             api_keys: Vec::new(),
-            cooldown_seconds: 45,
+            cooldown_seconds: default_cooldown(),
         }
     }
-}
-
-fn default_accent_color() -> String {
-    "#d8ff3e".to_string()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -67,10 +69,6 @@ pub struct AppConfig {
     pub auto_start: bool,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 impl Default for AppConfig {
@@ -102,11 +100,9 @@ pub fn config_file_path() -> PathBuf {
             if let Some(dir) = exe.parent() {
                 let legacy = dir.join("config.json");
                 if legacy.exists() {
-                    if let Ok(mut txt) = std::fs::read_to_string(&legacy) {
-                        // Protect against Program Files read-only issues by keeping in %APPDATA%
+                    if let Ok(txt) = std::fs::read_to_string(&legacy) {
                         let _ = std::fs::create_dir_all(&app_dir);
                         if std::fs::write(&path, &txt).is_ok() {
-                            txt.clear();
                             return path;
                         }
                     }
@@ -145,26 +141,12 @@ impl AppConfig {
         }
         Ok(())
     }
-
-    pub fn provider_for_model(&self, model: &str) -> ProviderConfig {
-        if let Some(idx) = self.model_provider.get(model) {
-            if let Some(p) = self.providers.get(*idx) {
-                return p.clone();
-            }
-        }
-        self.providers
-            .first()
-            .cloned()
-            .unwrap_or_default()
-    }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct KeyStats {
     pub ok: u64,
     pub fail: u64,
-    pub cooldown_until: Option<Instant>,
-    pub cooldown_total_secs: u64,
     pub last_error: String,
     pub last_used_secs: u64,
 }
@@ -174,7 +156,6 @@ pub struct KeyPoolState {
     /// Keys ordered by priority (index 0 = newest/prioritized)
     pub ordered_keys: Vec<String>,
     pub cursor: usize,
-    pub cooldowns: HashMap<String, Instant>,
     pub stats: HashMap<String, KeyStats>,
     pub last_seen_keys: Vec<String>,
 }
@@ -196,8 +177,7 @@ impl KeyPoolState {
         }
 
         if !new_keys.is_empty() && !self.last_seen_keys.is_empty() {
-            // Newly added keys go straight to priority #1 (most recent first), without
-            // wiping cooldowns of the existing pool.
+            // Newly added keys go straight to priority #1 (most recent first)
             let mut front = new_keys;
             front.reverse();
             let front_set = front.clone();
@@ -207,8 +187,12 @@ impl KeyPoolState {
             self.cursor = 0;
         }
 
-        self.cursor = if self.ordered_keys.is_empty() { 0 } else { self.cursor % self.ordered_keys.len() };
-        self.cooldowns.retain(|k, _| current_keys.contains(k));
+        self.cursor = if self.ordered_keys.is_empty() {
+            0
+        } else {
+            self.cursor % self.ordered_keys.len()
+        };
+        self.stats.retain(|k, _| current_keys.contains(k));
         self.last_seen_keys = self.ordered_keys.clone();
     }
 
@@ -241,74 +225,29 @@ impl KeyPoolState {
         self.last_seen_keys = self.ordered_keys.clone();
     }
 
-    pub fn clear_cooldowns(&mut self) {
-        self.cooldowns.clear();
-        for st in self.stats.values_mut() {
-            st.cooldown_until = None;
-            st.cooldown_total_secs = 0;
-        }
-    }
-
-    pub fn next_key(&mut self, _cooldown_secs: u64, exclude: &[String]) -> Option<String> {
-        let now = Instant::now();
+    /// Round-robin selection. No skipping, no failover, no cooldowns:
+    /// every request simply takes the next key in the priority order.
+    pub fn next_key(&mut self) -> Option<String> {
         let n = self.ordered_keys.len();
         if n == 0 {
             return None;
         }
-        // 1) Try healthy keys starting at round-robin cursor
-        for offset in 0..n {
-            let idx = (self.cursor + offset) % n;
-            let key = &self.ordered_keys[idx];
-            if exclude.contains(key) {
-                continue;
-            }
-            let ready = self
-                .cooldowns
-                .get(key)
-                .map(|until| *until <= now)
-                .unwrap_or(true);
-            if ready {
-                self.cursor = (idx + 1) % n;
-                return Some(key.clone());
-            }
-        }
-        // 2) All non-excluded keys cooling down -> pick the one whose cooldown ends earliest
-        let mut best: Option<(&String, Instant)> = None;
-        for key in &self.ordered_keys {
-            if exclude.contains(key) {
-                continue;
-            }
-            let until = self
-                .cooldowns
-                .get(key)
-                .copied()
-                .unwrap_or(now)
-                .max(now);
-            if best.map(|(_, t)| until < t).unwrap_or(true) {
-                best = Some((key, until));
-            }
-        }
-        if let Some((k, until)) = best {
-            if until > now {
-                self.cooldowns.remove(k);
-            }
-            return Some(k.clone());
-        }
-        None
-    }
-
-    pub fn mark_cooldown(&mut self, key: &str, secs: u64) {
-        self.cooldowns.insert(key.to_string(), Instant::now() + Duration::from_secs(secs));
-        let st = self.stats.entry(key.to_string()).or_default();
-        st.fail += 1;
-        st.cooldown_total_secs = secs;
-        st.cooldown_until = Some(Instant::now() + Duration::from_secs(secs));
-        st.last_used_secs = now_epoch_secs();
+        let idx = self.cursor % n;
+        let key = self.ordered_keys[idx].clone();
+        self.cursor = (idx + 1) % n;
+        Some(key)
     }
 
     pub fn mark_success(&mut self, key: &str) {
         let st = self.stats.entry(key.to_string()).or_default();
         st.ok += 1;
+        st.last_used_secs = now_epoch_secs();
+    }
+
+    pub fn mark_fail(&mut self, key: &str, err: String) {
+        let st = self.stats.entry(key.to_string()).or_default();
+        st.fail += 1;
+        st.last_error = err;
         st.last_used_secs = now_epoch_secs();
     }
 }
@@ -333,7 +272,10 @@ pub struct SharedState {
 }
 
 impl SharedState {
-    pub fn new(config: AppConfig, path: PathBuf) -> (Arc<Self>, tokio::sync::broadcast::Receiver<String>) {
+    pub fn new(
+        config: AppConfig,
+        path: PathBuf,
+    ) -> (Arc<Self>, tokio::sync::broadcast::Receiver<String>) {
         let (tx, rx) = tokio::sync::broadcast::channel(256);
         let st = Arc::new(Self {
             config: Arc::new(RwLock::new(config)),
@@ -365,9 +307,9 @@ impl SharedState {
         if let Err(e) = cfg.save(&self.path) {
             self.log(format!("Config save error: {e}"));
         }
-        // Keep key_order synced from current pool order so restarts preserve manual priority
         *self.config.write().unwrap() = cfg;
-    }}
+    }
+}
 
 pub fn normalize_base_url(url: &str) -> String {
     let mut u = url.trim().trim_end_matches('/').to_string();
@@ -383,28 +325,39 @@ pub fn normalize_base_url(url: &str) -> String {
 }
 
 /// Background watcher: reload config.json if user edits it externally (~1s check).
-/// Ignores mtime changes caused by the app's own `update_config_and_persist` saves.
-pub fn spawn_config_watcher(state: Arc<SharedState>, notify_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>) {
+pub fn spawn_config_watcher(
+    state: Arc<SharedState>,
+    notify_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+) {
     tokio::spawn(async move {
         let mut last_known_text = std::fs::read_to_string(&state.path).unwrap_or_default();
         let mut interval = tokio::time::interval(Duration::from_millis(1000));
         loop {
             interval.tick().await;
-            let Ok(text) = std::fs::read_to_string(&state.path) else { continue };
+            let Ok(text) = std::fs::read_to_string(&state.path) else {
+                continue;
+            };
             if text == last_known_text {
                 continue;
             }
             if let Ok(new_cfg) = serde_json::from_str::<AppConfig>(&text) {
                 let old_cfg = state.config.read().unwrap().clone();
-                let keys_changed = new_cfg.providers.iter().map(|p| &p.api_keys).collect::<Vec<_>>()
-                    != old_cfg.providers.iter().map(|p| &p.api_keys).collect::<Vec<_>>();
+                let keys_changed = new_cfg
+                    .providers
+                    .iter()
+                    .map(|p| &p.api_keys)
+                    .collect::<Vec<_>>()
+                    != old_cfg
+                        .providers
+                        .iter()
+                        .map(|p| &p.api_keys)
+                        .collect::<Vec<_>>();
                 {
                     let mut pool = state.key_pool.lock().await;
                     if let Some(p) = new_cfg.providers.first() {
                         pool.sync_keys(&p.api_keys);
                         if keys_changed {
-                            // Detect edited key on same line position: if key count same but a slot changed,
-                            // move the new value in that slot to priority #1 immediately.
+                            // Edited key on same slot -> move new value to priority #1
                             if let Some(old_p) = old_cfg.providers.first() {
                                 if old_p.api_keys.len() == p.api_keys.len() {
                                     for (idx, k) in p.api_keys.iter().enumerate() {
