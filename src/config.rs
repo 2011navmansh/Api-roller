@@ -79,12 +79,33 @@ impl Default for AppConfig {
 }
 
 pub fn config_file_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            return dir.join("config.json");
+    let app_dir = std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("C:\\ProgramData"))
+        .join("APIRoller");
+    let path = app_dir.join("config.json");
+
+    // Migrate legacy config.json sitting next to exe (if any)
+    if !path.exists() {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let legacy = dir.join("config.json");
+                if legacy.exists() {
+                    if let Ok(mut txt) = std::fs::read_to_string(&legacy) {
+                        // Protect against Program Files read-only issues by keeping in %APPDATA%
+                        let _ = std::fs::create_dir_all(&app_dir);
+                        if std::fs::write(&path, &txt).is_ok() {
+                            txt.clear();
+                            return path;
+                        }
+                    }
+                }
+            }
         }
+    } else if let Some(p) = path.parent() {
+        let _ = std::fs::create_dir_all(p);
     }
-    PathBuf::from("config.json")
+    path
 }
 
 impl AppConfig {

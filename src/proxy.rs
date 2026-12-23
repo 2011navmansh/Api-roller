@@ -149,35 +149,97 @@ async fn handle_proxy(State(ctx): State<ProxyCtx>, req: Request) -> Response {
             .into_response();
     }
 
-    // Auto-map thinking / reasoning_effort so client never misconfigures
+    // Auto-map & sanitize thinking / OpenAI-compatible params so client never misconfigures
+    let is_responses_api = path_only.ends_with("/responses");
     if let Some(obj) = json_body.as_mut() {
         if let Some(obj_map) = obj.as_object_mut() {
-            let supported = cfg_snapshot.thinking_levels.get(&model_name).cloned();
-            if let Some(levels) = &supported {
-                // Sync reasoning.effort <-> reasoning_effort
-                if let Some(eff) = obj_map
+            // Convert Anthropic / Qwen style thinking toggles into standard OpenAI effort
+            if let Some(th) = obj_map.remove("thinking") {
+                if let Some(t) = th.as_str() {
+                    let mapped: String = match t.to_lowercase().as_str() {
+                        "enabled" | "enable" | "true" => "medium".to_string(),
+                        "disabled" | "disable" | "false" => "none".to_string(),
+                        other => other.to_string(),
+                    };
+                    obj_map.entry("reasoning_effort").or_insert(json!(mapped));
+                } else if th.get("type").and_then(|t| t.as_str()).is_some() {
+                    let ty = th["type"].as_str().unwrap_or("");
+                    if ty == "enabled" {
+                        obj_map.entry("reasoning_effort").or_insert(json!("medium"));
+                    } else if ty == "disabled" {
+                        obj_map.entry("reasoning_effort").or_insert(json!("none"));
+                    }
+                } else if th.as_bool() == Some(true) {
+                    obj_map.entry("reasoning_effort").or_insert(json!("medium"));
+                }
+            }
+            if let Some(v) = obj_map.remove("enable_thinking") {
+                if v.as_bool() == Some(false) {
+                    obj_map.entry("reasoning_effort").or_insert(json!("none"));
+                }
+            }
+
+            // Extract effort from reasoning object OR reasoning_effort
+            let mut eff: Option<String> = obj_map
+                .get("reasoning_effort")
+                .and_then(|e| e.as_str())
+                .map(|s| s.to_string());
+            if eff.is_none() {
+                if let Some(e) = obj_map
                     .get("reasoning")
                     .and_then(|r| r.get("effort"))
                     .and_then(|e| e.as_str())
-                    .map(|s| s.to_string())
                 {
-                    obj_map.insert("reasoning_effort".to_string(), Value::String(eff));
+                    eff = Some(e.to_string());
                 }
-                if let Some(req_eff) = obj_map
-                    .get("reasoning_effort")
-                    .and_then(|e| e.as_str())
-                    .map(|s| s.to_lowercase())
-                {
-                    if req_eff == "default" || !levels.is_empty() {
-                        let mapped = map_effort(&req_eff, levels);
-                        match mapped {
-                            Some(e) if !levels.is_empty() => {
-                                obj_map.insert("reasoning_effort".to_string(), Value::String(e));
-                            }
-                            _ => {
-                                obj_map.remove("reasoning_effort");
-                            }
-                        }
+            }
+
+            let levels = cfg_snapshot.thinking_levels.get(&model_name).cloned();
+            let non_reasoning = model_is_non_reasoning(&model_name)
+                || levels.as_ref().map(|l| l.len() == 1 && l[0] == "default").unwrap_or(false);
+
+            if non_reasoning {
+                // Non-reasoning models reject reasoning fields on strict providers -> strip completely
+                obj_map.remove("reasoning_effort");
+                obj_map.remove("reasoning");
+            } else if is_responses_api {
+                // Responses API expects `reasoning: {"effort": "..."}` and NOT `reasoning_effort`
+                obj_map.remove("reasoning_effort");
+                if let Some(req_eff) = eff {
+                    let mapped = levels
+                        .as_ref()
+                        .filter(|l| !l.is_empty() && !(l.len() == 1 && l[0] == "default"))
+                        .and_then(|l| map_effort(&req_eff, l))
+                        .unwrap_or_else(|| normalize_level(&req_eff));
+                    if mapped != "default" {
+                        obj_map.insert("reasoning".to_string(), json!({"effort": mapped}));
+                    } else {
+                        obj_map.remove("reasoning");
+                    }
+                }
+            } else {
+                // /chat/completions expects `reasoning_effort` (top-level). Remove `reasoning` object
+                // because strict OpenAI-compatible providers reject it on chat/completions.
+                obj_map.remove("reasoning");
+                if let Some(req_eff) = eff {
+                    let mapped = levels
+                        .as_ref()
+                        .filter(|l| !l.is_empty() && !(l.len() == 1 && l[0] == "default"))
+                        .and_then(|l| map_effort(&req_eff, l))
+                        .unwrap_or_else(|| normalize_level(&req_eff));
+                    if mapped == "default" {
+                        obj_map.remove("reasoning_effort");
+                    } else {
+                        obj_map.insert("reasoning_effort".to_string(), Value::String(mapped));
+                    }
+                }
+            }
+
+            // max_completion_tokens <-> max_tokens compatibility handled on 400 retry as well
+            if !is_responses_api {
+                if obj_map.get("max_tokens").is_none() {
+                    if let Some(mct) = obj_map.get("max_completion_tokens").cloned() {
+                        obj_map.insert("max_tokens".to_string(), mct);
                     }
                 }
             }
@@ -213,6 +275,7 @@ async fn handle_proxy(State(ctx): State<ProxyCtx>, req: Request) -> Response {
 
     let mut last_error_body = String::from("Unknown upstream error");
     let mut last_status = StatusCode::BAD_GATEWAY;
+    let mut repaired_400 = false;
 
     if path_only.ends_with("/chat/completions") || path_only.ends_with("/responses") || path_only.ends_with("/completions") {
         ctx.state.total_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -321,6 +384,82 @@ async fn handle_proxy(State(ctx): State<ProxyCtx>, req: Request) -> Response {
             .ok()
             .and_then(|r| r.ok())
             .unwrap_or_default();
+
+        // 400 parameter error -> repair JSON body once and retry SAME key immediately (no cooldown!)
+        if status.as_u16() == 400 && !repaired_400 && is_post_json {
+            if let Some(fixed) = repair_body_for_400(&body_bytes, &err_text, &path_only) {
+                repaired_400 = true;
+                body_bytes = fixed;
+                ctx.state.log(format!(
+                    "HTTP 400 param fix: {} -> same key par turant retry",
+                    err_text.chars().take(120).collect::<String>()
+                ));
+                // Re-send on same key
+                let method2 = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
+                    .unwrap_or(reqwest::Method::POST);
+                let mut rb2 = ctx
+                    .client
+                    .request(method2, &target_url)
+                    .bearer_auth(&key)
+                    .header("Content-Type", content_type.clone())
+                    .body(body_bytes.clone());
+                if let Some(ac) = parts.headers.get("anthropic-version") {
+                    rb2 = rb2.header("anthropic-version", ac);
+                }
+                let r2 = tokio::time::timeout(ttfb, rb2.send()).await;
+                match r2 {
+                    Ok(Ok(r2)) if r2.status().is_success() => {
+                        let status2 = r2.status();
+                        ctx.state.log(format!("Repair retry SUCCESS ({})", status2.as_u16()));
+                        if let Ok(mut pool) = ctx.state.key_pool.try_lock() {
+                            pool.mark_success(&key);
+                        }
+                        let resp_status = StatusCode::from_u16(status2.as_u16()).unwrap_or(StatusCode::OK);
+                        let mut builder = Response::builder().status(resp_status);
+                        if let Some(ct) = r2.headers().get("content-type").and_then(|h| h.to_str().ok()) {
+                            if let Ok(hv) = HeaderValue::from_str(ct) {
+                                builder = builder.header("content-type", hv);
+                            }
+                        }
+                        return builder.body(Body::from_stream(r2.bytes_stream())).unwrap_or_else(|_| {
+                            (StatusCode::INTERNAL_SERVER_ERROR, "Response build error").into_response()
+                        });
+                    }
+                    Ok(Ok(r2)) => {
+                        let st2 = r2.status();
+                        let txt2 = tokio::time::timeout(Duration::from_secs(3), r2.text())
+                            .await.ok().and_then(|x| x.ok()).unwrap_or_default();
+                        last_error_body = txt2;
+                        last_status = StatusCode::from_u16(st2.as_u16()).unwrap_or(StatusCode::BAD_REQUEST);
+                    }
+                    _ => {
+                        last_error_body = "Repair retry timeout/error".to_string();
+                        last_status = StatusCode::BAD_GATEWAY;
+                    }
+                }
+                // 400 was a client request error, do NOT put key in cooldown; try next key if multiple or return
+                if attempt + 1 < max_attempts {
+                    continue;
+                }
+                break;
+            }
+        }
+
+        // Pure 400 bad-request (not key quota/auth) -> return to client without burning/cooling keys
+        if status.as_u16() == 400 || status.as_u16() == 422 {
+            last_error_body = err_text.clone();
+            last_status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_REQUEST);
+            if let Ok(mut pool) = ctx.state.key_pool.try_lock() {
+                if let Some(s) = pool.stats.get_mut(&key) {
+                    s.fail += 1;
+                    s.last_error = format!("HTTP {}", status.as_u16());
+                }
+            }
+            // Try other providers/keys only if model mapping differs? No: 400 is request-specific -> return now
+            ctx.state.log(format!("HTTP {} (client request issue, keys cooldown nahi hogi)", status.as_u16()));
+            break;
+        }
+
         last_error_body = err_text.clone();
         last_status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
 
@@ -400,6 +539,87 @@ fn normalize_level(e: &str) -> String {
         "x_high" | "extrahigh" | "extra_high" => "xhigh".to_string(),
         other => other.to_string(),
     }
+}
+
+fn model_is_non_reasoning(model: &str) -> bool {
+    let m = model.to_lowercase();
+    // Explicit non-reasoning families that reject reasoning_effort
+    (m.contains("gpt-4o") || m.contains("gpt-4.1") || m.contains("gpt-4-turbo") || m.contains("gpt-3.5")
+        || m.contains("deepseek-chat") || m.contains("deepseek-v3") && !m.contains("thinking")
+        || m.contains("llama-3") || m.contains("mistral") || m.contains("mixtral") || m.contains("qwen2.5-coder")
+        || m.contains("gemini-1.5") || m.contains("gemini-2.0-flash") || m.contains("claude-3-haiku"))
+        && !m.contains("thinking") && !m.contains("reasoning")
+}
+
+fn repair_body_for_400(body: &[u8], err: &str, path: &str) -> Option<Vec<u8>> {
+    let mut v: Value = serde_json::from_slice(body).ok()?;
+    let map = v.as_object_mut()?;
+    let e = err.to_lowercase();
+    let is_resp = path.ends_with("/responses");
+    let mut changed = false;
+
+    // 1. reasoning_effort / reasoning unsupported or invalid value
+    if e.contains("reasoning_effort") || e.contains("reasoning.effort") || e.contains("reasoning") {
+        if e.contains("unsupported") || e.contains("unrecognized") || e.contains("extra") || e.contains("does not support") || e.contains("unknown parameter") {
+            if map.remove("reasoning_effort").is_some() { changed = true; }
+            if map.remove("reasoning").is_some() { changed = true; }
+        } else if e.contains("invalid") || e.contains("not one of") || e.contains("expected") {
+            // Try removing unsupported level and let model default handle it
+            map.remove("reasoning_effort");
+            if let Some(r) = map.get_mut("reasoning").and_then(|r| r.as_object_mut()) {
+                r.remove("effort");
+            }
+            changed = true;
+        }
+    }
+
+    // 2. max_tokens vs max_completion_tokens
+    if e.contains("max_tokens") && e.contains("max_completion_tokens") {
+        if map.get("max_completion_tokens").is_some() && (e.contains("use max_completion_tokens") || e.contains("not supported")) {
+            let mt = map.remove("max_tokens");
+            if let Some(mt) = mt { map.insert("max_completion_tokens".to_string(), mt); changed = true; }
+        } else if map.get("max_tokens").is_some() && e.contains("unsupported") {
+            let mt = map.remove("max_tokens");
+            if let Some(mt) = mt { map.insert("max_completion_tokens".to_string(), mt); changed = true; }
+        } else {
+            if map.remove("max_completion_tokens").is_some() { changed = true; }
+        }
+    }
+
+    // 3. temperature / top_p / penalties unsupported with this model (o1/o3/gpt-5 reasoning etc.)
+    for p in ["temperature", "top_p", "presence_penalty", "frequency_penalty", "logprobs", "top_logprobs", "logit_bias", "user", "n", "stream_options"] {
+        if e.contains(p) && (e.contains("unsupported") || e.contains("does not support") || e.contains("unrecognized") || e.contains("not support") || e.contains("extra") || e.contains("unknown parameter") || e.contains("only the default")) {
+            if map.remove(p).is_some() { changed = true; }
+        }
+    }
+
+    // 4. Responses API vs Chat Completions specific field drift
+    if is_resp && e.contains("messages") {
+        if let Some(msgs) = map.remove("messages") {
+            map.insert("input".to_string(), msgs);
+            changed = true;
+        }
+    }
+    if !is_resp && e.contains("input") && map.get("input").is_some() && map.get("messages").is_none() {
+        let inp = map.remove("input").unwrap();
+        map.insert("messages".to_string(), inp);
+        changed = true;
+    }
+
+    // Generic: strip unknown parameter mentioned in quotes
+    if !changed {
+        for marker in ["unknown parameter: '", "unrecognized request argument supplied: ", "extra inputs are not permitted"] {
+            if let Some(idx) = e.find(marker) {
+                let rest = &e[idx + marker.len()..];
+                let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                if !name.is_empty() && map.remove(&name).is_some() {
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if changed { serde_json::to_vec(&v).ok() } else { None }
 }
 
 fn map_effort(req: &str, supported: &[String]) -> Option<String> {
