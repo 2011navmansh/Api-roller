@@ -18,7 +18,6 @@ use crate::config::{SharedState, normalize_base_url};
 use crate::thinking::rewrite_chat_body;
 
 pub struct RunningServer {
-    pub url: String,
     pub handle: JoinHandle<()>,
 }
 
@@ -83,7 +82,7 @@ pub async fn start_server(state: Arc<SharedState>) -> anyhow::Result<(String, Ru
         }
     });
 
-    Ok((url.clone(), RunningServer { url, handle }))
+    Ok((url, RunningServer { handle }))
 }
 
 async fn list_models(State(st): State<AppState>) -> impl IntoResponse {
