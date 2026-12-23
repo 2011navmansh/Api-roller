@@ -95,13 +95,30 @@
 
           <div class="two-col">
             <div class="field-block">
-              <label class="field-label" for="cooldownInput"><span>Cooldown</span><span class="unit">sec</span></label>
-              <input class="text-input mono" id="cooldownInput" type="number" min="5" max="3600" value="45" />
+              <label class="field-label" for="cooldownInput"><span>Cooldown</span><span class="unit" id="cooldownTotalLabel">45s total</span></label>
+              <div class="cd-input-group">
+                <input class="text-input mono" id="cooldownInput" type="number" min="1" max="604800" step="1" value="45" />
+                <select class="text-input cd-unit-select" id="cooldownUnit" aria-label="Cooldown unit">
+                  <option value="1">sec</option>
+                  <option value="60">min</option>
+                  <option value="3600">hour</option>
+                </select>
+              </div>
             </div>
             <div class="field-block">
               <label class="field-label" for="ttfbInput"><span>TTFB limit</span><span class="unit">sec</span></label>
               <input class="text-input mono" id="ttfbInput" type="number" min="1" max="120" value="6" />
             </div>
+          </div>
+          <div class="cd-presets" id="cooldownPresets">
+            <button type="button" class="cd-preset" data-cd-sec="45">45s</button>
+            <button type="button" class="cd-preset" data-cd-sec="300">5m</button>
+            <button type="button" class="cd-preset" data-cd-sec="1800">30m</button>
+            <button type="button" class="cd-preset" data-cd-sec="3600">1h</button>
+            <button type="button" class="cd-preset" data-cd-sec="21600">6h</button>
+            <button type="button" class="cd-preset" data-cd-sec="43200">12h</button>
+            <button type="button" class="cd-preset" data-cd-sec="86400">24h</button>
+            <button type="button" class="cd-preset" data-cd-sec="604800" title="7 days / weekly limit">7d</button>
           </div>
 
           <button class="btn subtle full" id="saveProviderBtn">
@@ -110,7 +127,7 @@
           </button>
 
           <p class="micro-note" id="failoverNote">
-            Key par 429 / 401 / timeout aaye toh turant cooldown + next key switch. Timeout <span id="ttfbNoteVal">6</span>s se zyada response na aaye toh rotate.
+            On 429 / 401 / timeout the key immediately enters cooldown and switches to the next key. Rotates if no response within <span id="ttfbNoteVal">6</span>s.
           </p>
         </section>
 
@@ -119,9 +136,9 @@
         <section class="side-section policy-section">
           <span class="eyebrow">Rotation policy</span>
           <ul class="policy-list">
-            <li><span class="p-idx">01</span><span>Nayi key pool mein aate hi <strong>Priority #1</strong> par.</span></li>
-            <li><span class="p-idx">02</span><span>Round-robin healthy keys ke beech, bina cooldown wali.</span></li>
-            <li><span class="p-idx">03</span><span>429 / 5xx / timeout par auto-skip, cooldown khatam hote hi wapas.</span></li>
+            <li><span class="p-idx">01</span><span>Newest key added to the pool goes straight to <strong>Priority #1</strong>.</span></li>
+            <li><span class="p-idx">02</span><span>Round-robin across healthy keys that are not on cooldown.</span></li>
+            <li><span class="p-idx">03</span><span>Auto-skip on 429 / 5xx / timeout; key returns as soon as cooldown ends.</span></li>
           </ul>
         </section>
 
@@ -199,7 +216,7 @@
 
             <div class="composer">
               <div class="composer-box" id="composerBox">
-                <textarea id="keyInput" rows="2" placeholder="Paste API keys here… (comma, space ya newline separated)" spellcheck="false"></textarea>
+                <textarea id="keyInput" rows="2" placeholder="Paste API keys here… (comma, space or newline separated)" spellcheck="false"></textarea>
                 <div class="composer-bar">
                   <span class="composer-hint"><span class="kbd">Ctrl</span>+<span class="kbd">↵</span> add · <span class="lime-text">newest → #1</span></span>
                   <div class="composer-btns">
@@ -233,8 +250,8 @@
                   <path d="M62 20h28M62 32h20M62 44h24" stroke="#2b2b26" stroke-width="2" stroke-linecap="round" stroke-dasharray="3 4"/>
                 </svg>
               </div>
-              <div class="empty-title">Pool abhi khaali hai</div>
-              <p class="empty-desc">Upar apni <span class="mono">sk-…</span> keys paste karein. Sabse nayi key seedha <span class="lime-text">priority #1</span> par chadh jayegi.</p>
+              <div class="empty-title">Key pool is empty</div>
+              <p class="empty-desc">Paste your <span class="mono">sk-…</span> keys above. The newest key automatically jumps to <span class="lime-text">priority #1</span>.</p>
             </div>
           </section>
 
@@ -295,8 +312,8 @@
                   <path d="M68 21h16M68 43h12" stroke="#2b2b26" stroke-width="2" stroke-linecap="round"/>
                 </svg>
               </div>
-              <div class="empty-title" id="modelEmptyTitle">Abhi models load nahi hue</div>
-              <p class="empty-desc" id="modelEmptyDesc"><span class="accent-btn-inline">Fetch models</span> dabayein — provider se list aayegi aur select karte hi thinking levels auto-detect honge.</p>
+              <div class="empty-title" id="modelEmptyTitle">No models loaded yet</div>
+              <p class="empty-desc" id="modelEmptyDesc">Click <span class="accent-btn-inline">Fetch models</span> to load models from the provider — thinking levels auto-detect as you select them.</p>
             </div>
           </section>
         </div>

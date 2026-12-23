@@ -55,7 +55,7 @@ pub async fn fetch_models(
             }
         }
     }
-    anyhow::bail!("Models fetch nahi ho paye: {last_err}")
+    anyhow::bail!("Failed to fetch models: {last_err}")
 }
 
 fn extract_meta_efforts(m: &Value) -> Option<Vec<String>> {
@@ -97,7 +97,7 @@ pub async fn auto_detect_thinking(state: Arc<SharedState>, provider_idx: usize, 
         }
     };
     if keys.is_empty() {
-        state.log("Thinking detect skip: koi API key nahi hai");
+        state.log("Thinking detection skipped: no API keys in the pool");
         return;
     }
 
@@ -142,7 +142,7 @@ pub async fn auto_detect_thinking(state: Arc<SharedState>, provider_idx: usize, 
         }
         let _ = cfg.save(&state.path);
     }
-    state.log("Saare selected models ke thinking levels auto-detect ho gaye.");
+    state.log("Thinking levels auto-detected for all selected models.");
 }
 
 async fn detect_one(

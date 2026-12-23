@@ -385,7 +385,7 @@ pub fn spawn_config_watcher(state: Arc<SharedState>) {
                             if let Some(p) = new_cfg.providers.first() {
                                 pool.sync_keys(&p.api_keys);
                             }
-                            state.log("config.json mein API keys change mili -> newest key turant priority par");
+                            state.log("External config.json key change detected -> newest key moved to top priority");
                         }
                         *state.config.write().unwrap() = new_cfg;
                     }

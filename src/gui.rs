@@ -308,7 +308,8 @@ impl Engine {
                 }
                 cfg.providers[0].base_url = normalize_base_url(base);
                 if let Some(c) = cooldown {
-                    cfg.providers[0].cooldown_seconds = c.clamp(5, 3600);
+                    // Allow up to 30 days so 6h / 12h / daily / weekly presets work
+                    cfg.providers[0].cooldown_seconds = c.clamp(5, 30 * 24 * 3600);
                 }
                 if let Some(t) = ttfb {
                     cfg.providers[0].ttfb_timeout_seconds = t.clamp(1, 120);
@@ -333,13 +334,13 @@ impl Engine {
                     added += 1;
                 }
                 if added == 0 {
-                    self.toast("Koi nayi unique key nahi mili — sab pehle se pool mein hain.", "warn");
+                    self.toast("No new unique keys found — all of them are already in the pool.", "warn");
                     return;
                 }
                 self.save_keys(current, newest);
                 self.state.log(format!("{added} new key(s) added -> newest key priority #1"));
                 self.toast(
-                    format!("{added} key(s) added. Sabse nayi key priority #1 par.").as_str(),
+                    format!("{added} key(s) added. Newest key is now priority #1.").as_str(),
                     "ok",
                 );
                 self.emit(self.snapshot());
@@ -361,7 +362,7 @@ impl Engine {
                 if current.contains(&target) {
                     self.save_keys(current, Some(target.clone()));
                     self.state.log(format!("Key ...{} prioritized to top of rotation.", tail4(&target)));
-                    self.toast("Key top priority par — cooldowns reset.", "ok");
+                    self.toast("Key promoted to top priority — cooldowns reset.", "ok");
                     self.emit(self.snapshot());
                 }
             }
@@ -378,7 +379,7 @@ impl Engine {
                         self.state.update_config_and_persist(cfg);
                         self.emit(self.snapshot());
                     } else {
-                        self.toast("Port 1024–65535 ke beech hona chahiye.", "warn");
+                        self.toast("Port must be between 1024 and 65535.", "warn");
                     }
                 }
             }
@@ -410,7 +411,7 @@ impl Engine {
                         Err(e) => {
                             st.log(format!("Server start FAILED: {e}"));
                             st.log("__SERVER_ERR__".to_string());
-                            st.log(format!("__TOAST_ERR__:Server start failed: {e} (port busy? dusra port try karein)"));
+                            st.log(format!("__TOAST_ERR__:Server start failed: {e} (port busy? try a different port)"));
                         }
                     }
                 });
@@ -428,7 +429,7 @@ impl Engine {
                     match arboard::Clipboard::new() {
                         Ok(mut cb) => {
                             if cb.set_text(text.to_string()).is_ok() {
-                                self.toast("Clipboard par copy ho gaya.", "ok");
+                                self.toast("Copied to clipboard.", "ok");
                             } else {
                                 self.toast("Copy failed.", "err");
                             }
@@ -448,7 +449,7 @@ impl Engine {
                 let base = self.base_provider().base_url;
                 let keys = self.base_provider().api_keys;
                 if keys.is_empty() {
-                    self.toast("Pehle kam se kam 1 API key add karein.", "warn");
+                    self.toast("Add at least 1 API key first.", "warn");
                     return;
                 }
                 let base = normalize_base_url(&base);
@@ -527,7 +528,7 @@ impl Engine {
                     cfg.selected_models.clone()
                 };
                 if targets.is_empty() {
-                    self.toast("Pehle models select karein thinking detect karne ke liye.", "warn");
+                    self.toast("Select at least 1 model to detect thinking levels.", "warn");
                     return;
                 }
                 self.run_thinking_detect(targets);

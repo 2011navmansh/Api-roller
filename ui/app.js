@@ -152,14 +152,65 @@
     }
   }
 
+  function formatDuration(secs) {
+    secs = Math.max(0, Math.floor(secs || 0));
+    if (secs >= 86400 && secs % 86400 === 0) return (secs / 86400) + 'd';
+    if (secs >= 3600) {
+      const h = Math.floor(secs / 3600);
+      const m = Math.floor((secs % 3600) / 60);
+      return m ? h + 'h ' + m + 'm' : h + 'h';
+    }
+    if (secs >= 60) {
+      const m = Math.floor(secs / 60);
+      const s = secs % 60;
+      return s ? m + 'm ' + s + 's' : m + 'm';
+    }
+    return secs + 's';
+  }
+
+  function readCooldownTotalSec() {
+    const val = parseFloat($('cooldownInput').value);
+    const mult = parseInt($('cooldownUnit').value, 10) || 1;
+    return Math.min(30 * 24 * 3600, Math.max(5, Math.round((isNaN(val) ? 45 : val) * mult)));
+  }
+
+  let lastCdMult = 1;
+  function setCooldownFromSeconds(totalSec) {
+    totalSec = Math.max(5, Math.floor(totalSec || 45));
+    const unitEl = $('cooldownUnit');
+    const cdEl = $('cooldownInput');
+    // Pick the cleanest unit so preset values read nicely (e.g. 6 hour, 12 hour, 30 min)
+    let mult = 1;
+    if (totalSec % 3600 === 0) mult = 3600;
+    else if (totalSec % 60 === 0) mult = 60;
+    unitEl.value = String(mult);
+    cdEl.value = String(Math.round(totalSec / mult));
+    lastCdMult = mult;
+    refreshCooldownUI();
+  }
+
+  function refreshCooldownUI() {
+    const total = readCooldownTotalSec();
+    $('cooldownTotalLabel').textContent = formatDuration(total) + ' total';
+    document.querySelectorAll('#cooldownPresets .cd-preset').forEach(btn => {
+      const bSec = parseInt(btn.getAttribute('data-cd-sec'), 10);
+      btn.classList.toggle('active', bSec === total);
+    });
+  }
+
   function syncInputs(s) {
     const portEl = $('portInput');
     const baseEl = $('baseUrlInput');
     const cdEl = $('cooldownInput');
+    const unitEl = $('cooldownUnit');
     const ttfbEl = $('ttfbInput');
     if (document.activeElement !== portEl) portEl.value = ui.port;
     if (document.activeElement !== baseEl) baseEl.value = ui.provider.baseUrl || '';
-    if (document.activeElement !== cdEl) cdEl.value = ui.provider.cooldownSeconds || 45;
+    if (document.activeElement !== cdEl && document.activeElement !== unitEl) {
+      setCooldownFromSeconds(ui.provider.cooldownSeconds || 45);
+    } else {
+      refreshCooldownUI();
+    }
     if (document.activeElement !== ttfbEl) ttfbEl.value = ui.provider.ttfbSeconds || 6;
     $('ttfbNoteVal').textContent = ui.provider.ttfbSeconds || 6;
   }
@@ -486,10 +537,10 @@
     const empty = $('modelEmpty');
     empty.style.display = shown.length === 0 ? 'flex' : 'none';
     if (shown.length === 0) {
-      $('modelEmptyTitle').textContent = all.length ? 'Filter mein koi model nahi mila' : 'Abhi models load nahi hue';
+      $('modelEmptyTitle').textContent = all.length ? 'No models match your filter' : 'No models loaded yet';
       $('modelEmptyDesc').innerHTML = all.length
-        ? 'Search ya family chip badal kar dekhein.'
-        : '<span class="accent-btn-inline">Fetch models</span> dabayein — /models fetch hoga. Model tick karte hi uske thinking levels auto-detect honge.';
+        ? 'Try changing the search term or family filter.'
+        : '<span class="accent-btn-inline">Fetch models</span> to load models — thinking levels auto-detect as soon as you select one.';
     }
 
     const selSet = new Set(ui.selectedModels);
@@ -580,7 +631,7 @@
             }
           });
           ui.fetchedList = ids;
-          toast(ids.length + ' models fetched. Tick karne par thinking levels auto-detect honge.', 'ok');
+          toast(ids.length + ' models fetched. Selecting a model auto-detects its thinking levels.', 'ok');
         }
         renderModels();
         break;
@@ -656,10 +707,32 @@
     send('setPort', { port: parseInt($('portInput').value, 10) || 8787 });
   });
 
+  // Cooldown unit selector + presets
+  $('cooldownUnit').addEventListener('change', () => {
+    const newMult = parseInt($('cooldownUnit').value, 10) || 1;
+    const cdEl = $('cooldownInput');
+    const prevVal = parseFloat(cdEl.value);
+    if (!isNaN(prevVal) && prevVal > 0) {
+      const totalSec = prevVal * lastCdMult;
+      const converted = totalSec / newMult;
+      cdEl.value = Number.isInteger(converted) ? String(converted) : String(Math.round(converted * 100) / 100);
+    }
+    lastCdMult = newMult;
+    refreshCooldownUI();
+  });
+
+  $('cooldownInput').addEventListener('input', refreshCooldownUI);
+  document.querySelectorAll('#cooldownPresets .cd-preset').forEach(btn => {
+    btn.addEventListener('click', () => {
+      setCooldownFromSeconds(parseInt(btn.getAttribute('data-cd-sec'), 10));
+    });
+  });
+
   $('saveProviderBtn').addEventListener('click', () => {
+    const cdSec = readCooldownTotalSec();
     send('saveProvider', {
       baseUrl: $('baseUrlInput').value.trim(),
-      cooldownSeconds: Math.max(5, parseInt($('cooldownInput').value, 10) || 45),
+      cooldownSeconds: cdSec,
       ttfbSeconds: Math.max(1, parseInt($('ttfbInput').value, 10) || 6)
     });
     $('ttfbNoteVal').textContent = parseInt($('ttfbInput').value, 10) || 6;
@@ -686,7 +759,7 @@
   // Models
   $('fetchModelsBtn').addEventListener('click', () => {
     if (!ui.keys.length) {
-      toast('Pehle kam se kam 1 API key add karein.', 'warn');
+      toast('Add at least 1 API key first.', 'warn');
       return;
     }
     send('saveProvider', { baseUrl: $('baseUrlInput').value.trim() });

@@ -144,7 +144,7 @@ async fn handle_proxy(State(ctx): State<ProxyCtx>, req: Request) -> Response {
     if provider.api_keys.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"error": {"message": "API Roller: Is provider mein koi API key nahi hai. GUI mein key add karein."}})),
+            Json(json!({"error": {"message": "API Roller: No API keys in the pool. Add an API key in the GUI first."}})),
         )
             .into_response();
     }
@@ -327,7 +327,7 @@ async fn handle_proxy(State(ctx): State<ProxyCtx>, req: Request) -> Response {
         let resp = match send_result {
             Err(_elapsed) => {
                 ctx.state.log(format!(
-                    "Key ...{} ne {}s mein response nahi diya -> cooldown + next key switch",
+                    "Key ...{} did not respond within {}s -> cooldown + switching to next key",
                     tail_key(&key),
                     ttfb.as_secs()
                 ));
@@ -354,7 +354,7 @@ async fn handle_proxy(State(ctx): State<ProxyCtx>, req: Request) -> Response {
 
         let status = resp.status();
         if status.is_success() {
-            ctx.state.log(format!("Key ...{} se SUCCESS ({})", tail_key(&key), status.as_u16()));
+            ctx.state.log(format!("Key ...{} SUCCESS ({})", tail_key(&key), status.as_u16()));
             if let Ok(mut pool) = ctx.state.key_pool.try_lock() {
                 pool.mark_success(&key);
             }
@@ -391,7 +391,7 @@ async fn handle_proxy(State(ctx): State<ProxyCtx>, req: Request) -> Response {
                 repaired_400 = true;
                 body_bytes = fixed;
                 ctx.state.log(format!(
-                    "HTTP 400 param fix: {} -> same key par turant retry",
+                    "HTTP 400 param fix: {} -> retrying immediately with same key",
                     err_text.chars().take(120).collect::<String>()
                 ));
                 // Re-send on same key
@@ -456,7 +456,7 @@ async fn handle_proxy(State(ctx): State<ProxyCtx>, req: Request) -> Response {
                 }
             }
             // Try other providers/keys only if model mapping differs? No: 400 is request-specific -> return now
-            ctx.state.log(format!("HTTP {} (client request issue, keys cooldown nahi hogi)", status.as_u16()));
+            ctx.state.log(format!("HTTP {} (client request issue, key will not be put on cooldown)", status.as_u16()));
             break;
         }
 
@@ -465,7 +465,7 @@ async fn handle_proxy(State(ctx): State<ProxyCtx>, req: Request) -> Response {
 
         let cd = retry_after.unwrap_or(provider.cooldown_seconds);
         ctx.state.log(format!(
-            "Key ...{} ERROR {} -> {}s cooldown, next key par switch",
+            "Key ...{} ERROR {} -> {}s cooldown, switching to next key",
             tail_key(&key),
             status.as_u16(),
             cd
@@ -481,7 +481,7 @@ async fn handle_proxy(State(ctx): State<ProxyCtx>, req: Request) -> Response {
     }
 
     ctx.state.log(format!(
-        "Saari API keys fail ho gayi: {}",
+        "All API keys failed: {}",
         last_error_body.chars().take(200).collect::<String>()
     ));
 
