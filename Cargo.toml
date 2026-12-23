@@ -15,6 +15,9 @@ tao = { version = "0.38.0", default-features = false, features = ["rwh_06"] }
 tokio = { version = "1.55.0", features = ["full"] }
 wry = { version = "0.58.2", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm"] }
+
 [profile.release]
 lto = true
 codegen-units = 1
