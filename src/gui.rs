@@ -2,20 +2,21 @@ use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tao::window::{ResizeDirection, Window, WindowBuilder};
 #[cfg(windows)]
 use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
+use tao::window::{ResizeDirection, Window, WindowBuilder};
 use wry::{
-    NewWindowResponse, PageLoadEvent, ScrollBarStyle, Theme, WebContext, WebView,
-    WebViewBuilder, WebViewBuilderExtWindows,
+    NewWindowResponse, PageLoadEvent, ScrollBarStyle, Theme, WebContext, WebView, WebViewBuilder,
+    WebViewBuilderExtWindows,
 };
 
 use crate::config::{ProviderConfig, SharedState, normalize_base_url};
@@ -24,8 +25,17 @@ use crate::thinking::{auto_detect_thinking, fetch_models};
 
 const BG: (u8, u8, u8, u8) = (13, 13, 12, 255);
 
+enum WinAction {
+    Min,
+    Max,
+    Close,
+    Drag,
+    Resize(String),
+}
+
 enum BridgeMsg {
     Js(String),
+    Win(WinAction),
 }
 
 #[derive(Deserialize)]
@@ -40,14 +50,18 @@ struct FetchedModel {
     meta_efforts: Option<Vec<String>>,
 }
 
+type FetchOutcome = (Instant, Result<Vec<(String, Option<Vec<String>>)>, String>);
+
 struct Engine {
     state: Arc<SharedState>,
     rt: tokio::runtime::Handle,
     fetched_models: Vec<FetchedModel>,
     server: Option<RunningServer>,
     server_url: String,
+    pending_server: Arc<Mutex<Option<(String, RunningServer)>>>,
+    last_fetch: Arc<Mutex<Option<FetchOutcome>>>,
+    last_cd_push: Instant,
     proxy: EventLoopProxy<BridgeMsg>,
-    last_fetch: Arc<Mutex<Option<(u64, Result<Vec<(String, Option<Vec<String>>)>, String>)>>>,
 }
 
 impl Engine {
@@ -62,8 +76,10 @@ impl Engine {
             fetched_models: Vec::new(),
             server: None,
             server_url: String::new(),
-            proxy,
+            pending_server: Arc::new(Mutex::new(None)),
             last_fetch: Arc::new(Mutex::new(None)),
+            last_cd_push: Instant::now(),
+            proxy,
         }
     }
 
@@ -77,49 +93,67 @@ impl Engine {
         self.emit(json!({"type": "toast", "msg": msg, "kind": kind}));
     }
 
-    fn push_full(&mut self) {
-        self.cleanup_fetch_result();
-        self.emit(self.snapshot());
-    }
+    /// Poll background async results; called from main-thread event loop ticks.
+    fn tick_async(&mut self) {
+        let mut changed = false;
 
-    fn push_logs(&self) {
-        let history = self.state.log_history.lock().map(|h| h.clone()).unwrap_or_default();
-        self.emit(json!({"type": "logs", "logs": history}));
-    }
-
-    fn cleanup_fetch_result(&mut self) {
-        let mut guard = match self.last_fetch.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        let ready = guard.as_ref().map(|(t, _)| t.elapsed() > Duration::from_millis(30)).unwrap_or(false);
-        if !ready {
-            return;
+        if let Ok(mut p) = self.pending_server.lock() {
+            if let Some((url, srv)) = p.take() {
+                self.server = Some(srv);
+                self.server_url = url.clone();
+                changed = true;
+            }
         }
-        if let Some((_, res)) = guard.take() {
-            match res {
-                Ok(list) => {
-                    for (id, _) in &list {
-                        self.fetched_models.retain(|m| &m.id != id);
+
+        let fetch_ready = self
+            .last_fetch
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(t, _)| t.elapsed() > Duration::from_millis(30)))
+            .unwrap_or(false);
+        if fetch_ready {
+            if let Ok(mut guard) = self.last_fetch.lock() {
+                if let Some((_, res)) = guard.take() {
+                    match res {
+                        Ok(list) => {
+                            for (id, _) in &list {
+                                self.fetched_models.retain(|m| &m.id != id);
+                            }
+                            let models: Vec<FetchedModel> = list
+                                .into_iter()
+                                .map(|(id, meta_efforts)| FetchedModel { id, meta_efforts })
+                                .collect();
+                            self.state.log(format!("Fetched {} models from provider.", models.len()));
+                            self.emit(json!({
+                                "type": "fetchDone",
+                                "ok": true,
+                                "count": models.len(),
+                                "fetched": models.iter().map(|m| json!({"id": m.id, "meta": m.meta_efforts})).collect::<Vec<_>>(),
+                            }));
+                        }
+                        Err(e) => {
+                            self.toast(&format!("Model fetch failed: {e}"), "err");
+                            self.emit(json!({"type": "fetchDone", "ok": false}));
+                        }
                     }
-                    let models: Vec<FetchedModel> = list
-                        .into_iter()
-                        .map(|(id, meta_efforts)| FetchedModel { id, meta_efforts })
-                        .collect();
-                    self.emit(json!({
-                        "type": "fetchDone",
-                        "ok": true,
-                        "count": models.len(),
-                        "fetched": models.iter().map(|m| json!({"id": m.id, "meta": m.meta_efforts})).collect::<Vec<_>>(),
-                        "thinking": self.state.config.read().unwrap().thinking_levels.clone(),
-                    }));
-                    self.state.log(format!("Fetched {} models from provider.", models.len()));
-                }
-                Err(e) => {
-                    self.toast(&format!("Model fetch failed: {e}"), "err");
-                    self.emit(json!({"type": "fetchDone", "ok": false}));
+                    self.emit(self.snapshot());
                 }
             }
+        }
+
+        if changed {
+            self.emit(self.snapshot());
+        }
+
+        let has_cooldown = self
+            .state
+            .key_pool
+            .try_lock()
+            .map(|p| p.stats.values().any(|s| s.cooldown_until.map(|u| u > Instant::now()).unwrap_or(false)))
+            .unwrap_or(false);
+        if (has_cooldown || self.server.is_some()) && self.last_cd_push.elapsed() >= Duration::from_secs(1) {
+            self.last_cd_push = Instant::now();
+            self.emit(self.snapshot());
         }
     }
 
@@ -160,8 +194,8 @@ impl Engine {
         let cfg = self.state.config.read().unwrap().clone();
         let p = cfg.providers.first().cloned().unwrap_or_default();
         let now = Instant::now();
-
         let pool = self.state.key_pool.try_lock().ok();
+
         let keys: Vec<Value> = p
             .api_keys
             .iter()
@@ -190,7 +224,7 @@ impl Engine {
                     }
                 }
                 json!({
-                    "id": key_hash(k, idx),
+                    "id": format!("{:x}", fnv1a(k.as_bytes()) ^ (idx as u64 * 0x9e3779b97f4a7c15)),
                     "masked": mask_key(k),
                     "raw": k,
                     "rank": rank,
@@ -209,12 +243,6 @@ impl Engine {
             .map(|m| json!({"id": m.id, "meta": m.meta_efforts}))
             .collect();
 
-        let mut port_busy = false;
-        if !self.server_url.is_empty() {
-            // server tracked by self.server.is_some()
-        }
-        let _ = port_busy;
-
         json!({
             "type": "snapshot",
             "server": {
@@ -222,7 +250,6 @@ impl Engine {
                 "url": self.server_url,
                 "port": cfg.listen_port,
                 "host": cfg.listen_host,
-                "uptime": self.state.uptime_secs(),
             },
             "provider": {
                 "name": p.name,
@@ -233,51 +260,42 @@ impl Engine {
             "keys": keys,
             "selectedModels": cfg.selected_models,
             "thinking": cfg.thinking_levels,
-            "modelProvider": cfg.model_provider,
-            "fetched": fetched,
             "configPath": self.state.path.to_string_lossy(),
-            "ramNote": "Native WebView2",
+            "metrics": {
+                "totalRequests": self.state.total_requests.load(std::sync::atomic::Ordering::Relaxed),
+                "rotations": self.state.rotations.load(std::sync::atomic::Ordering::Relaxed),
+                "active": self.state.active_requests.load(std::sync::atomic::Ordering::Relaxed),
+                "lastKey": self.state.last_active_key.lock().map(|s| s.clone()).unwrap_or_default(),
+            },
         })
     }
 
-    fn handle_ipc(&mut self, raw: &str, window: &Window) {
+    fn handle_ipc(&mut self, raw: &str) {
         let msg: IpcMsg = match serde_json::from_str(raw) {
             Ok(m) => m,
             Err(_) => return,
         };
         match msg.cmd.as_str() {
             "ready" => {
-                self.push_full();
-                self.push_logs();
+                self.emit(self.snapshot());
+                let history = self.state.log_history.lock().map(|h| h.clone()).unwrap_or_default();
+                self.emit(json!({"type": "logs", "logs": history}));
             }
-            "winMin" => window.set_minimized(true),
+            "winMin" => {
+                let _ = self.proxy.send_event(BridgeMsg::Win(WinAction::Min));
+            }
             "winMax" => {
-                let maximized = window.is_maximized();
-                window.set_maximized(!maximized);
-                self.emit(json!({"type": "maxState", "maximized": !maximized}));
+                let _ = self.proxy.send_event(BridgeMsg::Win(WinAction::Max));
             }
             "winClose" => {
-                if let Some(mut s) = self.server.take() {
-                    s.stop();
-                }
-                window.set_visible(false);
-                std::process::exit(0);
+                let _ = self.proxy.send_event(BridgeMsg::Win(WinAction::Close));
             }
             "winDrag" => {
-                let _ = window.drag_window();
+                let _ = self.proxy.send_event(BridgeMsg::Win(WinAction::Drag));
             }
             "winResize" => {
-                let dir = match msg.data.get("dir").and_then(|v| v.as_str()).unwrap_or("se") {
-                    "n" => ResizeDirection::North,
-                    "s" => ResizeDirection::South,
-                    "e" => ResizeDirection::East,
-                    "w" => ResizeDirection::West,
-                    "ne" => ResizeDirection::NorthEast,
-                    "nw" => ResizeDirection::NorthWest,
-                    "sw" => ResizeDirection::SouthWest,
-                    _ => ResizeDirection::SouthEast,
-                };
-                let _ = window.drag_resize_window(dir);
+                let dir = msg.data.get("dir").and_then(|v| v.as_str()).unwrap_or("se").to_string();
+                let _ = self.proxy.send_event(BridgeMsg::Win(WinAction::Resize(dir)));
             }
             "saveProvider" => {
                 let base = msg.data.get("baseUrl").and_then(|v| v.as_str()).unwrap_or("");
@@ -294,9 +312,10 @@ impl Engine {
                 if let Some(t) = ttfb {
                     cfg.providers[0].ttfb_timeout_seconds = t.clamp(1, 120);
                 }
+                let saved_base = cfg.providers[0].base_url.clone();
                 self.state.update_config_and_persist(cfg);
-                self.toast("Provider settings saved.", "ok");
-                self.push_full();
+                self.toast(&format!("Provider saved: {saved_base}"), "ok");
+                self.emit(self.snapshot());
             }
             "addKeys" => {
                 let text = msg.data.get("text").and_then(|v| v.as_str()).unwrap_or("");
@@ -313,13 +332,16 @@ impl Engine {
                     added += 1;
                 }
                 if added == 0 {
-                    self.toast("Koi nayi (unique) key nahi mili — sab pehle se pool mein hain.", "warn");
+                    self.toast("Koi nayi unique key nahi mili — sab pehle se pool mein hain.", "warn");
                     return;
                 }
                 self.save_keys(current, newest);
-                self.state.log(format!("{added} new key(s) added -> newest prioritized"));
-                self.toast(format!("{added} key(s) added. Sabse nayi key priority #1 par hai.").as_str(), "ok");
-                self.push_full();
+                self.state.log(format!("{added} new key(s) added -> newest key priority #1"));
+                self.toast(
+                    format!("{added} key(s) added. Sabse nayi key priority #1 par.").as_str(),
+                    "ok",
+                );
+                self.emit(self.snapshot());
             }
             "deleteKey" => {
                 let target = msg.data.get("raw").and_then(|v| v.as_str()).unwrap_or("");
@@ -329,7 +351,7 @@ impl Engine {
                 if current.len() != before {
                     self.save_keys(current, None);
                     self.state.log("API key removed from pool.");
-                    self.push_full();
+                    self.emit(self.snapshot());
                 }
             }
             "prioritizeKey" => {
@@ -337,25 +359,25 @@ impl Engine {
                 let current = self.base_provider().api_keys;
                 if current.contains(&target) {
                     self.save_keys(current, Some(target.clone()));
-                    self.state.log(format!("Key ...{} manually prioritized to top.", tail4(&target)));
-                    self.toast("Key top priority par set — cooldowns bhi reset.", "ok");
-                    self.push_full();
+                    self.state.log(format!("Key ...{} prioritized to top of rotation.", tail4(&target)));
+                    self.toast("Key top priority par — cooldowns reset.", "ok");
+                    self.emit(self.snapshot());
                 }
             }
             "clearCooldowns" => {
                 self.save_keys(self.base_provider().api_keys, None);
-                self.toast("Saare cooldowns reset — pool fresh hai.", "ok");
-                self.push_full();
+                self.toast("Pool cooldowns reset — all keys ready.", "ok");
+                self.emit(self.snapshot());
             }
             "setPort" => {
                 if let Some(port) = msg.data.get("port").and_then(|v| v.as_u64()) {
-                    if port >= 1024 && port <= 65535 {
+                    if (1024..=65535).contains(&port) {
                         let mut cfg = self.state.config.read().unwrap().clone();
                         cfg.listen_port = port as u16;
                         self.state.update_config_and_persist(cfg);
-                        self.push_full();
+                        self.emit(self.snapshot());
                     } else {
-                        self.toast("Port 1024 se 65535 ke beech hona chahiye.", "warn");
+                        self.toast("Port 1024–65535 ke beech hona chahiye.", "warn");
                     }
                 }
             }
@@ -364,55 +386,46 @@ impl Engine {
                     return;
                 }
                 let st = self.state.clone();
-                let proxy = self.proxy.clone();
+                let pending = self.pending_server.clone();
                 self.rt.spawn(async move {
                     match start_server(st.clone()).await {
                         Ok((url, srv)) => {
-                            st.log(format!("Server online at {url}"));
-                            let mut payload = json!({
-                                "type": "serverStarted",
-                                "url": url,
-                            });
-                            if let Ok(mut pool) = st.key_pool.try_lock() {
-                                if let Some(p) = st.config.read().unwrap().providers.first() {
-                                    pool.sync_keys(&p.api_keys);
-                                }
+                            if let Some(p) = st.config.read().unwrap().providers.first() {
+                                let keys = p.api_keys.clone();
+                                st.key_pool.lock().await.sync_keys(&keys);
                             }
-                            let _ = proxy.send_event(BridgeMsg::Js(format!("window.__arServerHandle && window.__arServerHandle();")));
-                            payload["port"] = json!(url);
-                            let _ = proxy.send_event(BridgeMsg::Js(String::new()));
-                            // Send structured event; RunningServer passed via static slot
-                            SERVER_SLOT.lock().unwrap().replace((payload["url"].as_str().unwrap_or("").to_string(), srv));
-                            let js = format!(
-                                "window.__arReceive({});",
-                                json!({"type": "serverOnline", "url": payload["url"]}).to_string()
-                            );
-                            let _ = proxy.send_event(BridgeMsg::Js(js));
+                            st.log(format!("Server online at {url}"));
+                            if let Ok(mut slot) = pending.lock() {
+                                *slot = Some((url, srv));
+                            }
                         }
                         Err(e) => {
                             st.log(format!("Server start FAILED: {e}"));
-                            let js = format!(
-                                "window.__arReceive({});",
-                                json!({"type": "toast", "kind": "err", "msg": format!("Server start failed: {e} (port busy?)")}).to_string()
-                            );
-                            let _ = proxy.send_event(BridgeMsg::Js(js));
+                            st.log("__SERVER_ERR__".to_string());
+                            st.log(format!("__TOAST_ERR__:Server start failed: {e} (port busy? dusra port try karein)"));
                         }
                     }
                 });
             }
             "stopServer" => {
-                self.stop_server();
+                if let Some(mut srv) = self.server.take() {
+                    srv.stop();
+                }
+                self.server_url.clear();
+                self.state.log("Server stopped by user.");
+                self.emit(self.snapshot());
             }
             "copy" => {
                 if let Some(text) = msg.data.get("text").and_then(|v| v.as_str()) {
                     match arboard::Clipboard::new() {
                         Ok(mut cb) => {
-                            let _ = cb.set_text(text.to_string());
-                            self.toast("Clipboard par copy ho gaya.", "ok");
+                            if cb.set_text(text.to_string()).is_ok() {
+                                self.toast("Clipboard par copy ho gaya.", "ok");
+                            } else {
+                                self.toast("Copy failed.", "err");
+                            }
                         }
-                        Err(e) => {
-                            self.toast(&format!("Clipboard error: {e}"), "err");
-                        }
+                        Err(e) => self.toast(&format!("Clipboard error: {e}"), "err"),
                     }
                 }
             }
@@ -443,7 +456,7 @@ impl Engine {
                         .await
                         .map_err(|e| e.to_string());
                     if let Ok(mut g) = slot.lock() {
-                        *g = Some((now_secs(), res));
+                        *g = Some((Instant::now(), res));
                     }
                 });
             }
@@ -467,10 +480,11 @@ impl Engine {
                 if need_detect {
                     self.run_thinking_detect(vec![id]);
                 }
-                self.push_full();
+                self.emit(self.snapshot());
             }
             "selectFiltered" => {
-                let ids: Vec<String> = msg.data
+                let ids: Vec<String> = msg
+                    .data
                     .get("ids")
                     .and_then(|v| v.as_array())
                     .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
@@ -495,7 +509,7 @@ impl Engine {
                 if !to_detect.is_empty() {
                     self.run_thinking_detect(to_detect);
                 }
-                self.push_full();
+                self.emit(self.snapshot());
             }
             "detectThinking" => {
                 let cfg = self.state.config.read().unwrap().clone();
@@ -514,18 +528,6 @@ impl Engine {
         }
     }
 
-    fn stop_server(&mut self) {
-        if let Some(mut srv) = self.server.take() {
-            srv.stop();
-        } else if let Some((_, mut srv)) = SERVER_SLOT.lock().unwrap().take() {
-            srv.stop();
-        }
-        self.server_url.clear();
-        self.state.log("Server stopped by user.");
-        self.emit(json!({"type": "serverOffline"}));
-        self.push_full();
-    }
-
     fn run_thinking_detect(&self, models: Vec<String>) {
         let st = self.state.clone();
         let proxy = self.proxy.clone();
@@ -537,7 +539,7 @@ impl Engine {
             st.log("Thinking level auto-detection complete.");
             let levels = st.config.read().unwrap().thinking_levels.clone();
             let js = format!(
-                "window.__arReceive({});",
+                "window.__arReceive && window.__arReceive({});",
                 json!({"type": "detectDone", "thinking": levels}).to_string()
             );
             let _ = proxy.send_event(BridgeMsg::Js(js));
@@ -545,23 +547,7 @@ impl Engine {
     }
 }
 
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-static SERVER_SLOT: std::sync::OnceLock<Mutex<Option<(String, RunningServer)>>> = std::sync::OnceLock::new();
-fn server_slot() -> &'static Mutex<Option<(String, RunningServer)>> {
-    SERVER_SLOT.get_or_init(|| Mutex::new(None))
-}
-
-fn key_hash(k: &str, idx: usize) -> String {
-    format!("{:x}", fxhash(k.as_bytes()) ^ (idx as u64 * 0x9e3779b97f4a7c15))
-}
-
-fn fxhash(data: &[u8]) -> u64 {
+fn fnv1a(data: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in data {
         h ^= *b as u64;
@@ -579,13 +565,11 @@ fn mask_key(k: &str) -> String {
     let chars: Vec<char> = k.chars().collect();
     if chars.len() <= 10 {
         let prefix: String = chars.iter().take(3).collect();
-        return format!("{}••••{}", prefix, tail4(k));
+        return format!("{}····{}", prefix, tail4(k));
     }
     let prefix: String = chars.iter().take(7).collect();
-    format!("{}••••••••{}", prefix, tail4(k))
+    format!("{}········{}", prefix, tail4(k))
 }
-
-static SERVER_SLOT_REF: std::sync::OnceLock<Mutex<Option<(String, RunningServer)>>> = std::sync::OnceLock::new();
 
 fn web_data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
@@ -597,28 +581,26 @@ fn web_data_dir() -> PathBuf {
 }
 
 fn icon_rgba(size: u32) -> (Vec<u8>, u32, u32) {
-    // Crisp geometric "AR" / roller mark icon generated procedurally
     let mut buf = vec![0u8; (size * size * 4) as usize];
     let s = size as i32;
-    let m = (size as f32 * 0.16) as i32;
+    let m = (size as f32 * 0.14) as i32;
     for y in 0..s {
         for x in 0..s {
             let idx = ((y * s + x) * 4) as usize;
             let in_sq = x >= m && x < s - m && y >= m && y < s - m;
             if in_sq {
-                // dark tile with lime geometric bars
-                let bar1 = x >= m + s / 8 && x <= m + s / 8 + s / 11 && y >= m + s / 6 && y < s - m - s / 6;
-                let bar2 = x >= s / 2 - s / 24 && x <= s / 2 + s / 24 && y >= m + s / 6 && y < s - m - s / 6;
-                let bar3 = x >= s - m - s / 8 - s / 11 && x <= s - m - s / 8 && y >= m + s / 6 && y < s - m - s / 6;
-                let bridge = y >= s / 2 - s / 22 && y <= s / 2 + s / 22;
-                if bar1 || bar2 || bar3 || (bridge && x >= m + s / 8 && x <= s - m - s / 8) {
+                let bar1 = x >= m + s / 7 && x <= m + s / 7 + s / 10 && y >= m + s / 5 && y < s - m - s / 5;
+                let bar2 = x >= s / 2 - s / 20 && x <= s / 2 + s / 20 && y >= m + s / 5 && y < s - m - s / 5;
+                let bar3 = x >= s - m - s / 7 - s / 10 && x <= s - m - s / 7 && y >= m + s / 5 && y < s - m - s / 5;
+                let bridge = y >= s / 2 - s / 20 && y <= s / 2 + s / 20;
+                if bar1 || bar2 || bar3 || (bridge && x >= m + s / 7 && x <= s - m - s / 7) {
                     buf[idx] = 216;
                     buf[idx + 1] = 255;
                     buf[idx + 2] = 62;
                 } else {
-                    buf[idx] = 20;
-                    buf[idx + 1] = 20;
-                    buf[idx + 2] = 19;
+                    buf[idx] = 18;
+                    buf[idx + 1] = 18;
+                    buf[idx + 2] = 17;
                 }
                 buf[idx + 3] = 255;
             }
@@ -627,19 +609,32 @@ fn icon_rgba(size: u32) -> (Vec<u8>, u32, u32) {
     (buf, size, size)
 }
 
+#[cfg(windows)]
+fn apply_dwm_dark(window: &Window) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    let hwnd = window.hwnd() as HWND;
+    unsafe {
+        let dark: i32 = 1;
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const i32 as *const core::ffi::c_void,
+            4,
+        );
+    }
+}
+
 pub fn run_gui(
     state: Arc<SharedState>,
     rt_handle: tokio::runtime::Handle,
     mut log_rx: tokio::sync::broadcast::Receiver<String>,
 ) -> anyhow::Result<()> {
-    let _ = SERVER_SLOT.get_or_init(|| Mutex::new(None));
-    let _ = SERVER_SLOT_REF.set(Mutex::new(None));
-
     let event_loop = EventLoopBuilder::<BridgeMsg>::with_user_event().build();
     let mut builder = WindowBuilder::new()
         .with_title("API Roller — Key Rotation Console")
-        .with_inner_size(tao::dpi::LogicalSize::new(1360.0, 880.0))
-        .with_min_inner_size(tao::dpi::LogicalSize::new(1080.0, 700.0))
+        .with_inner_size(tao::dpi::LogicalSize::new(1380.0, 900.0))
+        .with_min_inner_size(tao::dpi::LogicalSize::new(1060.0, 700.0))
         .with_decorations(false)
         .with_background_color(BG)
         .with_theme(Some(tao::window::Theme::Dark));
@@ -647,56 +642,176 @@ pub fn run_gui(
     #[cfg(windows)]
     {
         builder = builder.with_undecorated_shadow(true);
-        if let Ok(icon) = tao::window::Icon::from_rgba(icon_rgba(32).0, 32, 32) {
+        let (rgba, w, h) = icon_rgba(32);
+        if let Ok(icon) = tao::window::Icon::from_rgba(rgba, w, h) {
             builder = builder.with_window_icon(Some(icon));
         }
     }
 
     let window = builder.build(&event_loop)?;
     #[cfg(windows)]
-    {
-        apply_dwm_dark(&window);
-    }
+    apply_dwm_dark(&window);
 
     let proxy = event_loop.create_proxy();
-    let mut engine = Engine::new(state, rt_handle, proxy.clone());
-    let engine_ptr = Arc::new(Mutex::new(())); // marker only
-    drop(engine_ptr);
+    let engine = Rc::new(RefCell::new(Engine::new(state, rt_handle, proxy)));
 
     let mut web_ctx = WebContext::new(Some(web_data_dir()));
-
-    let html = include_str!("../ui/index.html");
+    let html_tpl = include_str!("../ui/index.html");
     let css = include_str!("../ui/styles.css");
     let js = include_str!("../ui/app.js");
-
-    let html_full = html
+    let html_full = html_tpl
         .replace("<!--STYLES-->", &format!("<style>{css}</style>"))
         .replace("<!--SCRIPT-->", &format!("<script>{js}</script>"));
+    let html_for_cb = html_full.clone();
 
     let init_script = r#"
         window.__arSend = function(cmd, data) {
             try { window.ipc.postMessage(JSON.stringify({cmd: cmd, data: data || {}})); } catch(e) {}
         };
+        window.addEventListener('contextmenu', function(e) {
+            var t = e.target;
+            if (!(t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable))) {
+                e.preventDefault();
+            }
+        });
+        document.addEventListener('keydown', function(e) {
+            if ((e.ctrlKey || e.metaKey) && (e.key === 'r' || e.key === 'R' || e.key === 'p' || e.key === 'P')) {
+                e.preventDefault();
+            }
+            if (e.key === 'F5') e.preventDefault();
+        });
     "#;
 
-    let mut ipc_engine = Engine::new(state_placeholder(&window), tokio::runtime::Handle::current(), proxy.clone());
-    drop(ipc_engine);
+    let ipc_engine = engine.clone();
+    let page_proxy = event_loop.create_proxy();
 
-    // Shared engine state across IPC closure and page-load callback via shared slot
-    let shared_engine: Arc<Mutex<Option<EngineShared>>> = Arc::new(Mutex::new(None));
-    drop(shared_engine);
+    let webview = WebViewBuilder::new_with_web_context(&mut web_ctx)
+        .with_custom_protocol("ar".to_string(), |_id, request| {
+            let uri = request.uri().to_string();
+            let after_scheme = uri.split("://").nth(1).unwrap_or("/");
+            let raw_path = after_scheme.split('/').skip(1).collect::<Vec<_>>().join("/");
+            let clean_path = raw_path.split('?').next().unwrap_or("");
+            match clean_path {
+                "" | "index.html" => wry::http::Response::builder()
+                    .header("Content-Type", "text/html; charset=utf-8")
+                    .header("Cache-Control", "no-store")
+                    .body(Cow::Owned(html_for_cb.clone().into_bytes()))
+                    .unwrap(),
+                "fonts/geist.woff2" => wry::http::Response::builder()
+                    .header("Content-Type", "font/woff2")
+                    .header("Cache-Control", "public, max-age=31536000")
+                    .body(Cow::Borrowed(&include_bytes!("../ui/fonts/geist-latin.woff2")[..]))
+                    .unwrap(),
+                "fonts/geist-mono.woff2" => wry::http::Response::builder()
+                    .header("Content-Type", "font/woff2")
+                    .header("Cache-Control", "public, max-age=31536000")
+                    .body(Cow::Borrowed(&include_bytes!("../ui/fonts/geist-mono-latin.woff2")[..]))
+                    .unwrap(),
+                _ => wry::http::Response::builder()
+                    .status(404)
+                    .body(Cow::Borrowed(&b"not found"[..]))
+                    .unwrap(),
+            }
+        })
+        .with_initialization_script(init_script)
+        .with_ipc_handler(move |req: wry::http::Request<String>| {
+            ipc_engine.borrow_mut().handle_ipc(req.body());
+        })
+        .with_url("ar://localhost/")
+        .with_background_color(BG)
+        .with_theme(Theme::Dark)
+        .with_scroll_bar_style(ScrollBarStyle::FluentOverlay)
+        .with_clipboard(true)
+        .with_browser_accelerator_keys(false)
+        .with_default_context_menus(cfg!(debug_assertions))
+        .with_devtools(cfg!(debug_assertions))
+        .with_hotkeys_zoom(false)
+        .with_back_forward_navigation_gestures(false)
+        .with_new_window_req_handler(|_url, _features| NewWindowResponse::Deny)
+        .with_navigation_handler(|url| url.starts_with("ar://") || url.starts_with("http://ar.localhost"))
+        .with_on_page_load_handler(move |event, _url| {
+            if matches!(event, PageLoadEvent::Finished) {
+                let js = "window.__arSend && window.__arSend('ready');".to_string();
+                let _ = page_proxy.send_event(BridgeMsg::Js(js));
+            }
+        })
+        .build(&window)?;
 
-    // Use shared core data instead of moving `engine` directly
-    let engine_holder: Arc<Mutex<EngineCore>> = Arc::new(Mutex::new(EngineCore::new(state_placeholder2(), rt_handle_placeholder(), proxy.clone())));
-    drop(engine_holder);
+    let mut event_loop = event_loop;
+    event_loop.run(move |event, _target, control_flow| {
+        *control_flow = ControlFlow::WaitUntil(
+            Instant::now() + Duration::from_millis(120),
+        );
 
-    Err(anyhow::anyhow!("placeholder"))
+        match event {
+            Event::NewEvents(StartCause::ResumeTimeReached { .. } | StartCause::WaitCancelled { .. }) => {
+                engine.borrow_mut().tick_async();
+                // Update cooldown countdowns in UI every ~1s via lightweight snapshot when running
+            }
+            Event::UserEvent(BridgeMsg::Js(js)) => {
+                if js == "window.__arTick();" {
+                    let _ = webview.evaluate_script("window.__arTick && window.__arTick();");
+                } else {
+                    let _ = webview.evaluate_script(&js);
+                }
+            }
+            Event::UserEvent(BridgeMsg::Win(action)) => match action {
+                WinAction::Min => window.set_minimized(true),
+                WinAction::Max => {
+                    let maximized = !window.is_maximized();
+                    window.set_maximized(maximized);
+                    let js = format!(
+                        "window.__arReceive && window.__arReceive({});",
+                        json!({"type": "maxState", "maximized": maximized}).to_string()
+                    );
+                    let _ = webview.evaluate_script(&js);
+                }
+                WinAction::Close => {
+                    if let Some(mut s) = engine.borrow_mut().server.take() {
+                        s.stop();
+                    }
+                    *control_flow = ControlFlow::Exit;
+                    std::process::exit(0);
+                }
+                WinAction::Drag => {
+                    let _ = window.drag_window();
+                }
+                WinAction::Resize(dir) => {
+                    let d = match dir.as_str() {
+                        "n" => ResizeDirection::North,
+                        "s" => ResizeDirection::South,
+                        "e" => ResizeDirection::East,
+                        "w" => ResizeDirection::West,
+                        "ne" => ResizeDirection::NorthEast,
+                        "nw" => ResizeDirection::NorthWest,
+                        "sw" => ResizeDirection::SouthWest,
+                        _ => ResizeDirection::SouthEast,
+                    };
+                    let _ = window.drag_resize_window(d);
+                }
+            },
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                if let Some(mut s) = engine.borrow_mut().server.take() {
+                    s.stop();
+                }
+                std::process::exit(0);
+            }
+            _ => {}
+        }
+
+        while let Ok(line) = log_rx.try_recv() {
+            if line.starts_with("__TOAST_ERR__:") {
+                let msg = line.trim_start_matches("__TOAST_ERR__:");
+                engine.borrow().toast(msg, "err");
+                continue;
+            }
+            if line.contains("__SERVER_ERR__") {
+                continue;
+            }
+            engine.borrow().emit(json!({"type": "log", "line": line}));
+        }
+    });
+
+    #[allow(unreachable_code)]
+    Ok(())
 }
-
-// placeholder helpers removed below
-fn state_placeholder(_w: &Window) -> Arc<SharedState> { unreachable!() }
-fn state_placeholder2() -> Arc<SharedState> { unreachable!() }
-fn rt_handle_placeholder() -> tokio::runtime::Handle { unreachable!() }
-struct EngineCore;
-impl EngineCore { fn new(_: Arc<SharedState>, _: tokio::runtime::Handle, _: EventLoopProxy<BridgeMsg>) -> Self { EngineCore } }
-struct EngineShared;

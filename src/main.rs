@@ -7,15 +7,19 @@ mod thinking;
 
 use config::{AppConfig, SharedState, config_file_path, spawn_config_watcher};
 use std::sync::Arc;
-use tokio::runtime::Runtime;
+use tokio::runtime::{Builder, Runtime};
 
 fn main() -> anyhow::Result<()> {
-    // Keep small tokio worker pool -> low RAM footprint
-    let rt = Runtime::new()?;
+    // Small tokio worker pool -> low CPU & RAM footprint
+    let rt: Runtime = Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("ar-worker")
+        .enable_all()
+        .build()?;
 
     let path = config_file_path();
     let cfg = AppConfig::load_or_default(&path);
-    let (state, log_rx) = SharedState::new(cfg, path.clone());
+    let (state, log_rx) = SharedState::new(cfg, path);
 
     // Background config.json hot-reload watcher
     let st_watcher: Arc<SharedState> = state.clone();
@@ -24,28 +28,10 @@ fn main() -> anyhow::Result<()> {
     });
 
     let rt_handle = rt.handle().clone();
-    let native_options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("API Roller - OpenAI Key Rotation Server")
-            .with_inner_size([1240.0, 820.0])
-            .with_min_inner_size([980.0, 680.0]),
-        ..Default::default()
-    };
 
-    // Keep `rt` alive for the whole GUI lifetime so server + background tasks keep running
-    let res = eframe::run_native(
-        "API Roller",
-        native_options,
-        Box::new(move |cc| {
-            Ok(Box::new(gui::ApiRollerApp::new(
-                cc,
-                state.clone(),
-                rt_handle.clone(),
-                log_rx.resubscribe(),
-            )))
-        }),
-    );
+    // Keeps `rt` alive in main stack frame for the entire WebView lifetime
+    let res = gui::run_gui(state, rt_handle, log_rx);
 
     drop(rt);
-    res.map_err(|e| anyhow::anyhow!("GUI error: {e}"))
+    res
 }

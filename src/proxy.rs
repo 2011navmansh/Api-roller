@@ -214,7 +214,16 @@ async fn handle_proxy(State(ctx): State<ProxyCtx>, req: Request) -> Response {
     let mut last_error_body = String::from("Unknown upstream error");
     let mut last_status = StatusCode::BAD_GATEWAY;
 
+    if path_only.ends_with("/chat/completions") || path_only.ends_with("/responses") || path_only.ends_with("/completions") {
+        ctx.state.total_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ctx.state.active_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let _guard = RequestGuard { state: ctx.state.clone(), track: path_only.ends_with("/chat/completions") || path_only.ends_with("/responses") || path_only.ends_with("/completions") };
+
     for attempt in 0..max_attempts {
+        if attempt > 0 {
+            ctx.state.rotations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let key = {
             let mut pool = ctx.state.key_pool.lock().await;
             pool.next_key(provider.cooldown_seconds, &tried)
@@ -223,6 +232,9 @@ async fn handle_proxy(State(ctx): State<ProxyCtx>, req: Request) -> Response {
             break;
         };
         tried.push(key.clone());
+        if let Ok(mut last) = ctx.state.last_active_key.lock() {
+            *last = tail_key(&key);
+        }
 
         let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
             .unwrap_or(reqwest::Method::POST);
@@ -351,8 +363,20 @@ async fn handle_proxy(State(ctx): State<ProxyCtx>, req: Request) -> Response {
     }
 }
 
-fn tail_key(k: &str) -> String {
-    let chars: Vec<char> = k.chars().collect();
+struct RequestGuard {
+    state: Arc<SharedState>,
+    track: bool,
+}
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        if self.track {
+            self.state.active_requests.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+fn tail_key(k: &str) -> String {    let chars: Vec<char> = k.chars().collect();
     let start = chars.len().saturating_sub(4);
     chars[start..].iter().collect()
 }

@@ -271,6 +271,10 @@ pub struct SharedState {
     pub log_tx: tokio::sync::broadcast::Sender<String>,
     pub log_history: std::sync::Mutex<Vec<String>>,
     pub started_at: Instant,
+    pub total_requests: std::sync::atomic::AtomicU64,
+    pub rotations: std::sync::atomic::AtomicU64,
+    pub active_requests: std::sync::atomic::AtomicU64,
+    pub last_active_key: std::sync::Mutex<String>,
 }
 
 impl SharedState {
@@ -289,6 +293,10 @@ impl SharedState {
             log_tx: tx,
             log_history: std::sync::Mutex::new(Vec::new()),
             started_at: Instant::now(),
+            total_requests: std::sync::atomic::AtomicU64::new(0),
+            rotations: std::sync::atomic::AtomicU64::new(0),
+            active_requests: std::sync::atomic::AtomicU64::new(0),
+            last_active_key: std::sync::Mutex::new(String::new()),
         });
         (st, rx)
     }
