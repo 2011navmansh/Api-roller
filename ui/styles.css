@@ -91,6 +91,8 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .rg-nw { top: 0; left: 0; width: 12px; height: 12px; cursor: nwse-resize; }
 .rg-se { bottom: 0; right: 0; width: 12px; height: 12px; cursor: nwse-resize; }
 .rg-sw { bottom: 0; left: 0; width: 12px; height: 12px; cursor: nesw-resize; }
+body.maximized .rg { display: none !important; pointer-events: none; }
+body.maximized .app-shell { border: 0; }
 
 .app-shell {
   display: flex; flex-direction: column;

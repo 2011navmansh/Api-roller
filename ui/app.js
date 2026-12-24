@@ -527,6 +527,17 @@
   }
 
   // ---------- IPC incoming ----------
+  window.__arMaxSync = function (maximized) {
+    ui.maximized = !!maximized;
+    document.body.classList.toggle('maximized', ui.maximized);
+    const icon = $('maxIcon');
+    if (icon) {
+      icon.innerHTML = ui.maximized
+        ? '<rect x="4" y="8" width="12" height="12" rx="2"/><path d="M8 8V6a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2"/>'
+        : '<rect x="4" y="4" width="16" height="16" rx="2"/>';
+    }
+  };
+
   window.__arReceive = function (msg) {
     if (!msg || !msg.type) return;
     switch (msg.type) {
@@ -550,13 +561,7 @@
         toast(msg.message || msg.msg || '', msg.kind || msg.level || 'ok');
         break;
       case 'maxState': {
-        ui.maximized = !!msg.maximized;
-        const icon = $('maxIcon');
-        if (icon) {
-          icon.innerHTML = ui.maximized
-            ? '<rect x="4" y="8" width="12" height="12" rx="2"/><path d="M8 8V6a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2"/>'
-            : '<rect x="4" y="4" width="16" height="16" rx="2"/>';
-        }
+        window.__arMaxSync(msg.maximized);
         break;
       }
       case 'fetchStart':
@@ -626,6 +631,7 @@
   document.querySelectorAll('.rg').forEach(el => {
     el.addEventListener('mousedown', (e) => {
       e.preventDefault();
+      if (ui.maximized) return;
       send('winResize', { dir: el.dataset.dir });
     });
   });
@@ -687,6 +693,11 @@
       toast('Add at least 1 API key first.', 'warn');
       return;
     }
+    if (ui.fetching) return;
+    ui.fetching = true;
+    $('fetchBtnLabel').textContent = 'Fetching…';
+    $('fetchIcon').classList.add('spin');
+    $('fetchModelsBtn').disabled = true;
     send('saveProvider', { baseUrl: $('baseUrlInput').value.trim() });
     send('fetchModels');
   });

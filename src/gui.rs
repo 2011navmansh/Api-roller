@@ -750,7 +750,69 @@ pub fn run_gui(
     let hwnd = window.hwnd() as isize;
     #[cfg(not(windows))]
     let hwnd = 0isize;
-    let engine = Rc::new(RefCell::new(Engine::new(state, rt_handle, proxy, hwnd)));
+    let engine = Rc::new(RefCell::new(Engine::new(state, rt_handle, proxy.clone(), hwnd)));
+
+    // System tray icon (Windows): left-click restores window, right-click opens menu.
+    #[cfg(windows)]
+    let _tray: Option<TrayHandle> = {
+        use std::sync::Arc;
+        use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+
+        let show_item = MenuItem::with_id("ar-show", "Show API Roller", true, None);
+        let quit_item = MenuItem::with_id("ar-quit", "Quit API Roller", true, None);
+        let menu = Menu::new();
+        let _ = menu.append(&show_item);
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&quit_item);
+
+        let tray_built = icon_rgba(32);
+        let tray_icon = tray_icon::Icon::from_rgba(tray_built.0, tray_built.1, tray_built.2).ok().and_then(|icon| {
+            tray_icon::TrayIconBuilder::new()
+                .with_id("api-roller-tray")
+                .with_menu(Box::new(menu.clone()))
+                .with_tooltip("API Roller — Key Rotation Console")
+                .with_icon(icon)
+                .with_menu_on_left_click(false)
+                .build()
+                .ok()
+        });
+
+        let show_id = show_item.id().clone();
+        let quit_id = quit_item.id().clone();
+        let menu_proxy = proxy.clone();
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+            if event.id == show_id {
+                let _ = menu_proxy.send_event(BridgeMsg::Win(WinAction::ShowRestore));
+            } else if event.id == quit_id {
+                let _ = menu_proxy.send_event(BridgeMsg::Win(WinAction::Quit));
+            }
+        })));
+
+        // Left click on tray icon restores the window
+        let tray_proxy = proxy.clone();
+        std::thread::spawn(move || {
+            let rx = tray_icon::TrayIconEvent::receiver();
+            while let Ok(ev) = rx.recv() {
+                if let tray_icon::TrayIconEvent::Click {
+                    button: tray_icon::MouseButton::Left,
+                    button_state: tray_icon::MouseButtonState::Up,
+                    ..
+                } = ev
+                {
+                    let _ = tray_proxy.send_event(BridgeMsg::Win(WinAction::ShowRestore));
+                }
+            }
+        });
+
+        tray_icon.map(|tray| TrayHandle {
+            tray,
+            show_item,
+            quit_item,
+            _menu: menu,
+        })
+    };
+    #[cfg(not(windows))]
+    let _tray: Option<()> = None;
 
     let mut web_ctx = WebContext::new(Some(web_data_dir()));
     let html_tpl = include_str!("../ui/index.html");
@@ -780,7 +842,7 @@ pub fn run_gui(
     "#;
 
     let ipc_engine = engine.clone();
-    let page_proxy = event_loop.create_proxy();
+    let page_proxy = proxy.clone();
 
     let webview = WebViewBuilder::new_with_web_context(&mut web_ctx)
         .with_custom_protocol("ar".to_string(), move |_id, request| {
@@ -833,11 +895,19 @@ pub fn run_gui(
         .with_navigation_handler(|url| url.starts_with("ar://") || url.starts_with("http://ar.localhost"))
         .with_on_page_load_handler(move |event, _url| {
             if matches!(event, PageLoadEvent::Finished) {
-                let js = "window.__arSend && window.__arSend('ready');".to_string();
-                let _ = page_proxy.send_event(BridgeMsg::Js(js));
+                let _ = page_proxy.send_event(BridgeMsg::PageReady);
             }
         })
         .build(&window)?;
+
+    // Initial maximize state sync
+    {
+        let js = format!(
+            "window.__arMaxSync && window.__arMaxSync({});",
+            window.is_maximized()
+        );
+        let _ = webview.evaluate_script(&js);
+    }
 
     let event_loop = event_loop;
     event_loop.run(move |event, _target, control_flow| {
@@ -847,26 +917,42 @@ pub fn run_gui(
             Event::NewEvents(StartCause::ResumeTimeReached { .. } | StartCause::WaitCancelled { .. }) => {
                 engine.borrow_mut().tick_async();
             }
+            Event::UserEvent(BridgeMsg::PageReady) => {
+                let _ = webview.evaluate_script("window.__arSend && window.__arSend('ready');");
+                let js = format!(
+                    "window.__arMaxSync && window.__arMaxSync({});",
+                    window.is_maximized()
+                );
+                let _ = webview.evaluate_script(&js);
+            }
             Event::UserEvent(BridgeMsg::Js(js)) => {
                 let _ = webview.evaluate_script(&js);
             }
             Event::UserEvent(BridgeMsg::Win(action)) => match action {
                 WinAction::Min => window.set_minimized(true),
-                WinAction::Max => {
+                WinAction::ToggleMax => {
                     let maximized = !window.is_maximized();
                     window.set_maximized(maximized);
                     let js = format!(
-                        "window.__arReceive && window.__arReceive({});",
-                        json!({"type": "maxState", "maximized": maximized}).to_string()
+                        "window.__arMaxSync && window.__arMaxSync({});",
+                        maximized
                     );
                     let _ = webview.evaluate_script(&js);
                 }
                 WinAction::Close => {
-                    if let Some(s) = engine.borrow_mut().server.take() {
-                        s.stop();
+                    let keep_running = {
+                        let e = engine.borrow();
+                        e.state.config.read().unwrap().close_to_tray && e.server.is_some()
+                    };
+                    if keep_running {
+                        window.set_visible(false);
+                    } else {
+                        if let Some(s) = engine.borrow_mut().server.take() {
+                            s.stop();
+                        }
+                        *control_flow = ControlFlow::Exit;
+                        std::process::exit(0);
                     }
-                    *control_flow = ControlFlow::Exit;
-                    std::process::exit(0);
                 }
                 WinAction::Drag => {
                     let _ = window.drag_window();
@@ -884,12 +970,45 @@ pub fn run_gui(
                     };
                     let _ = window.drag_resize_window(d);
                 }
-            },
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                if let Some(s) = engine.borrow_mut().server.take() {
-                    s.stop();
+                WinAction::ShowRestore => {
+                    window.set_visible(true);
+                    window.set_minimized(false);
+                    window.set_focus();
+                    let js = format!(
+                        "window.__arMaxSync && window.__arMaxSync({});",
+                        window.is_maximized()
+                    );
+                    let _ = webview.evaluate_script(&js);
                 }
-                std::process::exit(0);
+                WinAction::Quit => {
+                    if let Some(s) = engine.borrow_mut().server.take() {
+                        s.stop();
+                    }
+                    *control_flow = ControlFlow::Exit;
+                    std::process::exit(0);
+                }
+            },
+            Event::WindowEvent { event: WindowEvent::Resized(_), .. } => {
+                let js = format!(
+                    "window.__arMaxSync && window.__arMaxSync({});",
+                    window.is_maximized()
+                );
+                let _ = webview.evaluate_script(&js);
+            }
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                let keep_running = {
+                    let e = engine.borrow();
+                    e.state.config.read().unwrap().close_to_tray && e.server.is_some()
+                };
+                if keep_running {
+                    window.set_visible(false);
+                } else {
+                    if let Some(s) = engine.borrow_mut().server.take() {
+                        s.stop();
+                    }
+                    *control_flow = ControlFlow::Exit;
+                    std::process::exit(0);
+                }
             }
             _ => {}
         }
