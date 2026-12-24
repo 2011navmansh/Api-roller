@@ -25,17 +25,28 @@ use crate::thinking::{auto_detect_thinking, fetch_models};
 
 const BG: (u8, u8, u8, u8) = (13, 13, 12, 255);
 
+#[cfg(windows)]
+struct TrayHandle {
+    tray: tray_icon::TrayIcon,
+    show_item: tray_icon::menu::MenuItem,
+    quit_item: tray_icon::menu::MenuItem,
+    _menu: tray_icon::menu::Menu,
+}
+
 enum WinAction {
     Min,
-    Max,
+    ToggleMax,
     Close,
     Drag,
     Resize(String),
+    ShowRestore,
+    Quit,
 }
 
 enum BridgeMsg {
     Js(String),
     Win(WinAction),
+    PageReady,
 }
 
 #[derive(Deserialize)]
@@ -60,6 +71,7 @@ struct Engine {
     server_url: String,
     pending_server: Arc<Mutex<Option<(String, RunningServer)>>>,
     last_fetch: Arc<Mutex<Option<FetchOutcome>>>,
+    fetch_in_flight: Arc<std::sync::atomic::AtomicBool>,
     last_push: Instant,
     proxy: EventLoopProxy<BridgeMsg>,
     hwnd: isize,
@@ -80,6 +92,7 @@ impl Engine {
             server_url: String::new(),
             pending_server: Arc::new(Mutex::new(None)),
             last_fetch: Arc::new(Mutex::new(None)),
+            fetch_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last_push: Instant::now(),
             proxy,
             hwnd,
@@ -119,6 +132,7 @@ impl Engine {
             .and_then(|g| g.as_ref().map(|(t, _)| t.elapsed() > Duration::from_millis(30)))
             .unwrap_or(false);
         if fetch_ready {
+            self.fetch_in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
             if let Ok(mut guard) = self.last_fetch.lock() {
                 if let Some((_, res)) = guard.take() {
                     match res {
@@ -333,7 +347,7 @@ impl Engine {
                 let _ = self.proxy.send_event(BridgeMsg::Win(WinAction::Min));
             }
             "winMax" => {
-                let _ = self.proxy.send_event(BridgeMsg::Win(WinAction::Max));
+                let _ = self.proxy.send_event(BridgeMsg::Win(WinAction::ToggleMax));
             }
             "winClose" => {
                 let _ = self.proxy.send_event(BridgeMsg::Win(WinAction::Close));
@@ -528,10 +542,14 @@ impl Engine {
                     self.toast("Add at least 1 API key first.", "warn");
                     return;
                 }
+                if self.fetch_in_flight.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
                 let base = normalize_base_url(&base);
                 self.state.log(format!("Fetching /models from {base} ..."));
                 self.emit(json!({"type": "fetchStart"}));
                 let slot = self.last_fetch.clone();
+                let in_flight = self.fetch_in_flight.clone();
                 self.rt.spawn(async move {
                     let client = Client::builder()
                         .connect_timeout(Duration::from_secs(8))
@@ -542,6 +560,8 @@ impl Engine {
                         .map_err(|e| e.to_string());
                     if let Ok(mut g) = slot.lock() {
                         *g = Some((Instant::now(), res));
+                    } else {
+                        in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
                     }
                 });
             }
