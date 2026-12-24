@@ -62,6 +62,7 @@ struct Engine {
     last_fetch: Arc<Mutex<Option<FetchOutcome>>>,
     last_push: Instant,
     proxy: EventLoopProxy<BridgeMsg>,
+    hwnd: isize,
 }
 
 impl Engine {
@@ -69,6 +70,7 @@ impl Engine {
         state: Arc<SharedState>,
         rt: tokio::runtime::Handle,
         proxy: EventLoopProxy<BridgeMsg>,
+        hwnd: isize,
     ) -> Self {
         Self {
             state,
@@ -80,6 +82,7 @@ impl Engine {
             last_fetch: Arc::new(Mutex::new(None)),
             last_push: Instant::now(),
             proxy,
+            hwnd,
         }
     }
 
@@ -91,6 +94,10 @@ impl Engine {
 
     fn toast(&self, msg: &str, kind: &str) {
         self.emit(json!({"type": "toast", "msg": msg, "kind": kind}));
+        if kind == "err" {
+            self.state.log(format!("ERROR: {msg}"));
+            crate::notify::error_notify(self.hwnd, "API Roller — Error", msg);
+        }
     }
 
     /// Poll background async results; called from main-thread event loop ticks.
@@ -271,8 +278,6 @@ impl Engine {
                     "rank": rank,
                     "ok": ok,
                     "fail": fail,
-                    "cooldownLeft": 0,
-                    "cooldownTotal": 0,
                     "lastError": last_err,
                 })
             })
@@ -295,7 +300,6 @@ impl Engine {
             "provider": {
                 "name": p.name,
                 "baseUrl": p.base_url,
-                "cooldownSeconds": p.cooldown_seconds,
             },
             "keys": keys,
             "fetched": fetched,
@@ -343,15 +347,11 @@ impl Engine {
             }
             "saveProvider" => {
                 let base = msg.data.get("baseUrl").and_then(|v| v.as_str()).unwrap_or("");
-                let cooldown = msg.data.get("cooldownSeconds").and_then(|v| v.as_u64());
                 let mut cfg = self.state.config.read().unwrap().clone();
                 if cfg.providers.is_empty() {
                     cfg.providers.push(ProviderConfig::default());
                 }
                 cfg.providers[0].base_url = normalize_base_url(base);
-                if let Some(c) = cooldown {
-                    cfg.providers[0].cooldown_seconds = c.clamp(5, 30 * 24 * 3600);
-                }
                 let saved_base = cfg.providers[0].base_url.clone();
                 self.state.update_config_and_persist(cfg);
                 self.toast(&format!("Provider saved: {saved_base}"), "ok");
@@ -439,11 +439,12 @@ impl Engine {
                     self.emit(self.snapshot());
                 }
             }
-            "clearCooldowns" => {
+            "resetKeyStats" => {
                 let st = self.state.clone();
                 self.rt.spawn(async move {
                     let mut pool = st.key_pool.lock().await;
                     for s in pool.stats.values_mut() {
+                        s.ok = 0;
                         s.fail = 0;
                         s.last_error.clear();
                     }
@@ -476,6 +477,11 @@ impl Engine {
             }
             "startServer" => {
                 self.request_start_server();
+            }
+            "ensureRunning" => {
+                if self.state.config.read().unwrap().auto_start && self.server.is_none() {
+                    self.request_start_server();
+                }
             }
             "stopServer" => {
                 self.stop_server_now("Server stopped by user.");
@@ -720,7 +726,11 @@ pub fn run_gui(
     apply_dwm_dark(&window);
 
     let proxy = event_loop.create_proxy();
-    let engine = Rc::new(RefCell::new(Engine::new(state, rt_handle, proxy)));
+    #[cfg(windows)]
+    let hwnd = window.hwnd() as isize;
+    #[cfg(not(windows))]
+    let hwnd = 0isize;
+    let engine = Rc::new(RefCell::new(Engine::new(state, rt_handle, proxy, hwnd)));
 
     let mut web_ctx = WebContext::new(Some(web_data_dir()));
     let html_tpl = include_str!("../ui/index.html");

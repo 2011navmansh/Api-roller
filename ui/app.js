@@ -12,8 +12,8 @@
     maximized: false,
     serverUrl: '',
     port: 8787,
-    keys: [],               // [{id, masked, raw, rank, ok, fail, cooldownLeft, cooldownTotal, lastError}]
-    provider: { name: '', baseUrl: '', cooldownSeconds: 45 },
+    keys: [],               // [{id, masked, raw, rank, ok, fail, lastError}]
+    provider: { name: '', baseUrl: '' },
     configPath: '',
     selectedModels: [],
     thinking: {},           // id -> [levels]
@@ -40,24 +40,42 @@
 
   function tail(k) { return String(k || '').slice(-4); }
 
+  function showErrorBanner(message) {
+    const banner = $('errorBanner');
+    if (!banner) return;
+    const msgEl = $('errorBannerMsg');
+    if (msgEl) msgEl.textContent = message;
+    banner.classList.add('show');
+    clearTimeout(ui._errBannerTimer);
+    ui._errBannerTimer = setTimeout(hideErrorBanner, 30000);
+  }
+
+  function hideErrorBanner() {
+    const banner = $('errorBanner');
+    if (banner) banner.classList.remove('show');
+    clearTimeout(ui._errBannerTimer);
+  }
+
   function toast(message, kind) {
     const stack = $('toastStack');
     const el = document.createElement('div');
     el.className = 'toast ' + (kind || 'ok');
+    if (kind === 'err') el.setAttribute('role', 'alert');
     el.innerHTML = '<span class="t-bar"></span><span>' + esc(message) + '</span>';
     stack.appendChild(el);
     while (stack.children.length > 4) stack.removeChild(stack.firstChild);
     setTimeout(() => {
       el.classList.add('out');
       setTimeout(() => { if (el.parentNode) el.parentNode.removeChild(el); }, 220);
-    }, kind === 'err' ? 4200 : 2600);
+    }, kind === 'err' ? 6000 : 2600);
+    if (kind === 'err') showErrorBanner(message);
   }
 
   // ---------- Console ----------
   function classifyLog(line) {
     const l = line.toLowerCase();
     if (l.includes('fail') || l.includes('error') || l.includes('not started')) return 'err';
-    if (l.includes('cooldown') || l.includes('switch') || l.includes('timeout') || l.includes('rotat') || l.includes('priorit')) return 'rot';
+    if (l.includes('switch') || l.includes('timeout') || l.includes('rotat') || l.includes('priorit')) return 'rot';
     if (l.includes('success') || l.includes('online') || l.includes('complete') || l.includes('added') || l.includes('fetched') || l.includes('saved')) return 'ok';
     return 'all';
   }
@@ -167,64 +185,11 @@
     }
   }
 
-  function formatDuration(secs) {
-    secs = Math.max(0, Math.floor(secs || 0));
-    if (secs >= 86400 && secs % 86400 === 0) return (secs / 86400) + 'd';
-    if (secs >= 3600) {
-      const h = Math.floor(secs / 3600);
-      const m = Math.floor((secs % 3600) / 60);
-      return m ? h + 'h ' + m + 'm' : h + 'h';
-    }
-    if (secs >= 60) {
-      const m = Math.floor(secs / 60);
-      const s = secs % 60;
-      return s ? m + 'm ' + s + 's' : m + 'm';
-    }
-    return secs + 's';
-  }
-
-  function readCooldownTotalSec() {
-    const val = parseFloat($('cooldownInput').value);
-    const mult = parseInt($('cooldownUnit').value, 10) || 1;
-    return Math.min(30 * 24 * 3600, Math.max(5, Math.round((isNaN(val) ? 45 : val) * mult)));
-  }
-
-  let lastCdMult = 1;
-  function setCooldownFromSeconds(totalSec) {
-    totalSec = Math.max(5, Math.floor(totalSec || 45));
-    const unitEl = $('cooldownUnit');
-    const cdEl = $('cooldownInput');
-    // Pick the cleanest unit so preset values read nicely (e.g. 6 hour, 12 hour, 30 min)
-    let mult = 1;
-    if (totalSec % 3600 === 0) mult = 3600;
-    else if (totalSec % 60 === 0) mult = 60;
-    unitEl.value = String(mult);
-    cdEl.value = String(Math.round(totalSec / mult));
-    lastCdMult = mult;
-    refreshCooldownUI();
-  }
-
-  function refreshCooldownUI() {
-    const total = readCooldownTotalSec();
-    $('cooldownTotalLabel').textContent = formatDuration(total) + ' total';
-    document.querySelectorAll('#cooldownPresets .cd-preset').forEach(btn => {
-      const bSec = parseInt(btn.getAttribute('data-cd-sec'), 10);
-      btn.classList.toggle('active', bSec === total);
-    });
-  }
-
   function syncInputs(s) {
     const portEl = $('portInput');
     const baseEl = $('baseUrlInput');
-    const cdEl = $('cooldownInput');
-    const unitEl = $('cooldownUnit');
     if (document.activeElement !== portEl) portEl.value = ui.port;
     if (document.activeElement !== baseEl) baseEl.value = ui.provider.baseUrl || '';
-    if (document.activeElement !== cdEl && document.activeElement !== unitEl) {
-      setCooldownFromSeconds(ui.provider.cooldownSeconds || 45);
-    } else {
-      refreshCooldownUI();
-    }
   }
 
   function renderServerControls() {
@@ -246,15 +211,15 @@
 
   // ---------- Metrics & sparkline ----------
   function renderStats() {
-    let ready = 0, cd = 0;
+    let ready = ui.keys.length, errored = 0;
     for (const k of ui.keys) {
-      if (k.cooldownLeft > 0) cd++; else ready++;
+      if (k.fail > 0 && k.lastError) errored++;
     }
 
     setVal($('mTotal'), ui.metrics.totalRequests || 0);
     $('mRate').textContent = (ui.metrics.active || 0) > 0 ? (ui.metrics.active + ' in-flight') : (ui.running ? 'listening' : 'stopped');
     setVal($('mRotations'), ui.metrics.rotations || 0);
-    $('mRotTag').textContent = cd > 0 ? (cd + ' cooling') : (ui.keys.length ? 'healthy pool' : 'pool empty');
+    $('mRotTag').textContent = ui.keys.length ? (errored > 0 ? errored + ' with errors' : 'healthy pool') : 'pool empty';
 
     const inflight = ui.metrics.active || 0;
     setVal($('mActive'), inflight);
@@ -266,7 +231,7 @@
       hb.innerHTML = '<div class="hb empty"></div>'.repeat(12);
     } else {
       hb.innerHTML = ui.keys.map(k =>
-        '<div class="hb ' + (k.cooldownLeft > 0 ? 'cd' : 'ok') + '" title="' + esc(k.masked) + '"></div>'
+        '<div class="hb ' + (k.fail > 0 && k.lastError ? 'cd' : 'ok') + '" title="' + esc(k.masked) + '"></div>'
       ).join('');
     }
 
@@ -327,8 +292,8 @@
       const parts = [];
       ordered.slice(0, 14).forEach((k, i) => {
         if (i > 0) parts.push('<span class="c-arrow">→</span>');
-        const cd = k.cooldownLeft > 0;
-        parts.push('<span class="c-node ' + (i === 0 ? 'p1' : (cd ? 'cd' : '')) + '" title="' + esc(k.masked) + '">' +
+        const bad = k.fail > 0 && k.lastError;
+        parts.push('<span class="c-node ' + (i === 0 ? 'p1' : (bad ? 'cd' : '')) + '" title="' + esc(k.masked) + '">' +
           (i + 1) + '·' + esc(tail(k.raw)) + '</span>');
       });
       if (ordered.length > 14) parts.push('<span class="c-arrow">+' + (ordered.length - 14) + '</span>');
@@ -372,12 +337,11 @@
       '</div>' +
       '<div class="kc-bottom">' +
         '<div class="kc-stats"><span>ok <b data-f="ok">0</b></span><span>fail <b data-f="fail">0</b></span></div>' +
-        '<span class="kc-cd"></span>' +
-      '</div>' +
-      '<div class="cd-bar" style="width:0"></div>';
+        '<span class="kc-pos"></span>' +
+      '</div>';
 
     card.querySelector('.kc-key').textContent = maskKey(rawKey);
-    card.title = 'Double-click to set Priority #1';
+    card.title = 'Double-click to promote to Priority #1';
 
     card.addEventListener('dblclick', (e) => {
       if (e.target.closest('button')) return;
@@ -420,17 +384,16 @@
   }
 
   function updateKeyCard(card, k, idx) {
+    const hasErr = k.fail > 0 && k.lastError;
     card.classList.toggle('p1', idx === 0);
-    card.classList.toggle('cd', k.cooldownLeft > 0);
+    card.classList.toggle('cd', !!hasErr);
 
     card.querySelector('.prio-badge').textContent = '#' + (idx + 1);
 
     const tag = card.querySelector('.kc-tag');
     let cls = 'ok', txt = 'READY';
-    if (k.cooldownLeft > 0) {
-      cls = 'cd'; txt = 'CD ' + formatDuration(k.cooldownLeft);
-    } else if (k.fail > 0 && k.lastError) {
-      cls = 'fail'; txt = 'RECOVERED';
+    if (hasErr) {
+      cls = 'fail'; txt = 'ERROR';
     } else if (idx === 0) {
       cls = 'top'; txt = 'TOP #1';
     }
@@ -440,25 +403,17 @@
     card.querySelector('[data-f="ok"]').textContent = (k.ok || 0).toLocaleString();
     card.querySelector('[data-f="fail"]').textContent = (k.fail || 0).toLocaleString();
 
-    card.querySelector('.kc-cd').textContent = k.cooldownLeft > 0 ? 'cooling · ' + formatDuration(k.cooldownLeft) + ' left' : (idx === 0 ? 'first in rotation' : 'in queue #' + (idx + 1));
-
-    const bar = card.querySelector('.cd-bar');
-    if (k.cooldownLeft > 0) {
-      const total = Math.max(k.cooldownTotal || 0, ui.provider.cooldownSeconds || 45, k.cooldownLeft);
-      bar.style.width = Math.max(3, Math.min(100, (k.cooldownLeft / total) * 100)) + '%';
-      bar.style.display = 'block';
-    } else {
-      bar.style.display = 'none';
-    }
+    card.querySelector('.kc-pos').textContent = idx === 0 ? 'first in rotation' : 'in queue #' + (idx + 1);
 
     let strip = card.querySelector('.err-strip');
-    if (k.cooldownLeft > 0 && k.lastError) {
+    if (hasErr) {
       if (!strip) {
         strip = document.createElement('div');
         strip.className = 'err-strip';
         card.appendChild(strip);
       }
-      strip.textContent = k.lastError;
+      strip.textContent = 'Last error: ' + k.lastError;
+      strip.title = k.lastError;
     } else if (strip) {
       strip.remove();
     }
@@ -703,39 +658,14 @@
     send('setPort', { port: parseInt($('portInput').value, 10) || 8787 });
   });
 
-  // Cooldown unit selector + presets
-  $('cooldownUnit').addEventListener('change', () => {
-    const newMult = parseInt($('cooldownUnit').value, 10) || 1;
-    const cdEl = $('cooldownInput');
-    const prevVal = parseFloat(cdEl.value);
-    if (!isNaN(prevVal) && prevVal > 0) {
-      const totalSec = prevVal * lastCdMult;
-      const converted = totalSec / newMult;
-      cdEl.value = Number.isInteger(converted) ? String(converted) : String(Math.round(converted * 100) / 100);
-    }
-    lastCdMult = newMult;
-    refreshCooldownUI();
-  });
-
-  $('cooldownInput').addEventListener('input', refreshCooldownUI);
-  document.querySelectorAll('#cooldownPresets .cd-preset').forEach(btn => {
-    btn.addEventListener('click', () => {
-      setCooldownFromSeconds(parseInt(btn.getAttribute('data-cd-sec'), 10));
-    });
-  });
-
   $('saveProviderBtn').addEventListener('click', () => {
-    const cdSec = readCooldownTotalSec();
     send('saveProvider', {
       baseUrl: $('baseUrlInput').value.trim(),
-      cooldownSeconds: cdSec
     });
   });
 
-  ['baseUrlInput', 'cooldownInput'].forEach(id => {
-    $(id).addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') $('saveProviderBtn').click();
-    });
+  $('baseUrlInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') $('saveProviderBtn').click();
   });
 
   // Keys
@@ -747,7 +677,8 @@
     }
   });
   $('clearKeyInputBtn').addEventListener('click', () => { $('keyInput').value = ''; $('keyInput').focus(); });
-  $('clearCooldownsBtn').addEventListener('click', () => send('clearCooldowns'));
+  $('resetStatsBtn').addEventListener('click', () => send('resetKeyStats'));
+  $('errorBannerClose').addEventListener('click', hideErrorBanner);
   $('openConfigBtn').addEventListener('click', () => send('openConfig'));
 
   // Models
@@ -966,4 +897,5 @@
 
   applyAccentTheme(currentAccent, false);
   send('ready');
+  setTimeout(() => send('ensureRunning'), 300);
 })();

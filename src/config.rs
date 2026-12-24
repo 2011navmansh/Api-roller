@@ -5,9 +5,6 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::Mutex;
 
-fn default_cooldown() -> u64 {
-    45
-}
 fn default_port() -> u16 {
     8787
 }
@@ -31,9 +28,6 @@ pub struct ProviderConfig {
     pub base_url: String,
     #[serde(default)]
     pub api_keys: Vec<String>,
-    /// Kept for config.json / UI compatibility. Keys never cool down automatically.
-    #[serde(default = "default_cooldown")]
-    pub cooldown_seconds: u64,
 }
 
 impl Default for ProviderConfig {
@@ -42,7 +36,6 @@ impl Default for ProviderConfig {
             name: default_provider_name(),
             base_url: "https://api.openai.com/v1".to_string(),
             api_keys: Vec::new(),
-            cooldown_seconds: default_cooldown(),
         }
     }
 }

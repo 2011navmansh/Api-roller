@@ -2,6 +2,7 @@
 
 mod config;
 mod gui;
+mod notify;
 mod proxy;
 mod thinking;
 

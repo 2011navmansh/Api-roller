@@ -98,35 +98,13 @@
             <input class="text-input mono full" id="baseUrlInput" type="text" placeholder="https://api.openai.com/v1" spellcheck="false" />
           </div>
 
-          <div class="field-block">
-            <label class="field-label" for="cooldownInput"><span>Cooldown</span><span class="unit" id="cooldownTotalLabel">45s total</span></label>
-            <div class="cd-input-group">
-              <input class="text-input mono" id="cooldownInput" type="number" min="1" max="2592000" step="1" value="45" />
-              <select class="text-input cd-unit-select" id="cooldownUnit" aria-label="Cooldown unit">
-                <option value="1">sec</option>
-                <option value="60">min</option>
-                <option value="3600">hour</option>
-              </select>
-            </div>
-          </div>
-          <div class="cd-presets" id="cooldownPresets">
-            <button type="button" class="cd-preset" data-cd-sec="45">45s</button>
-            <button type="button" class="cd-preset" data-cd-sec="300">5m</button>
-            <button type="button" class="cd-preset" data-cd-sec="1800">30m</button>
-            <button type="button" class="cd-preset" data-cd-sec="3600">1h</button>
-            <button type="button" class="cd-preset" data-cd-sec="21600">6h</button>
-            <button type="button" class="cd-preset" data-cd-sec="43200">12h</button>
-            <button type="button" class="cd-preset" data-cd-sec="86400">24h</button>
-            <button type="button" class="cd-preset" data-cd-sec="604800" title="7 days / weekly limit">7d</button>
-          </div>
-
           <button class="btn subtle full" id="saveProviderBtn">
             <svg viewBox="0 0 24 24"><path d="M5 12l4 4L19 6"/></svg>
             Save provider settings
           </button>
 
           <p class="micro-note" id="failoverNote">
-            Keys are used in round-robin order. Upstream errors pass straight through to the client — no automatic key skip, no failover and no TTFB cutoff.
+            Keys are used in round-robin order. Upstream errors pass straight through to the client — no automatic key skip, no failover, no cooldown and no TTFB cutoff. Errors trigger a desktop notification and sound.
           </p>
         </section>
 
@@ -196,6 +174,20 @@
           </div>
         </section>
 
+        <!-- ERROR BANNER -->
+        <div class="error-banner" id="errorBanner" role="alert">
+          <span class="eb-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9L2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
+          </span>
+          <span class="eb-copy">
+            <strong class="eb-title">Error</strong>
+            <span class="eb-msg" id="errorBannerMsg"></span>
+          </span>
+          <button class="icon-btn sm" id="errorBannerClose" title="Dismiss error" aria-label="Dismiss error">
+            <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+          </button>
+        </div>
+
         <!-- TWO PANES -->
         <div class="panes">
           <!-- KEY POOL -->
@@ -206,9 +198,9 @@
                 <span class="count-badge" id="keyCountBadge">0</span>
               </div>
               <div class="pane-actions">
-                <button class="btn ghost sm" id="clearCooldownsBtn" title="Reset all cooldown timers">
+                <button class="btn ghost sm" id="resetStatsBtn" title="Reset ok / fail counters for all keys">
                   <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
-                  Reset timers
+                  Reset stats
                 </button>
               </div>
             </div>

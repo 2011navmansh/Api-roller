@@ -114,6 +114,11 @@ fn mask_short(k: &str) -> String {
     format!("...{}", k.chars().skip(n - 4).collect::<String>())
 }
 
+fn report_error(st: &SharedState, msg: &str) {
+    let short: String = msg.chars().take(200).collect();
+    st.log(format!("__TOAST_ERR__:{short}"));
+}
+
 async fn chat_completions(State(st): State<AppState>, req: Request) -> Response {
     st.shared
         .total_requests
@@ -197,10 +202,9 @@ async fn forward_raw(
         (normalize_base_url(&provider.base_url), provider.api_keys.len())
     };
     if key_count == 0 {
-        return text_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "No API keys configured in API Roller pool.",
-        );
+        let msg = "No API keys configured in API Roller pool.";
+        report_error(&st.shared, msg);
+        return text_err(StatusCode::SERVICE_UNAVAILABLE, msg);
     }
 
     let key_opt = {
@@ -208,10 +212,9 @@ async fn forward_raw(
         pool.next_key()
     };
     let Some(key) = key_opt else {
-        return text_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "No API keys configured in API Roller pool.",
-        );
+        let msg = "No API keys configured in API Roller pool.";
+        report_error(&st.shared, msg);
+        return text_err(StatusCode::SERVICE_UNAVAILABLE, msg);
     };
 
     let req_no = st.shared.total_requests.load(std::sync::atomic::Ordering::Relaxed);
@@ -270,6 +273,10 @@ async fn forward_raw(
                 mask_short(&key),
                 short
             ));
+            report_error(
+                &st.shared,
+                &format!("Upstream connection error on {}: {short}", mask_short(&key)),
+            );
             return text_err(
                 StatusCode::BAD_GATEWAY,
                 &format!("Upstream connection error: {short}"),
@@ -370,6 +377,15 @@ async fn forward_raw(
         mask_short(&key),
         short_msg
     ));
+    report_error(
+        &st.shared,
+        &format!(
+            "Upstream HTTP {} on {}: {}",
+            status.as_u16(),
+            mask_short(&key),
+            short_msg
+        ),
+    );
 
     let mut err_resp = Response::builder().status(status.as_u16());
     if let Some(h) = err_resp.headers_mut() {
